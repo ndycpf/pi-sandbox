@@ -592,16 +592,25 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
           offset,
           limit,
         });
-        if (verdict.decision === "allow") return;
         if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
-        const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
-        if (choice.action === "abort") {
-          return { block: true, reason: `Sandbox: read access denied for "${path}"` };
+        if (verdict.decision === "ask") {
+          const choice = await promptReadBlock(
+            pi,
+            ctx,
+            path,
+            config.permissionPromptTimeoutSeconds,
+          );
+          if (choice.action === "abort") {
+            return { block: true, reason: `Sandbox: read access denied for "${path}"` };
+          }
+          accessReview.operatorAnswered();
+          await applyChoice(choice.action, "read", choice.value, ctx.cwd);
         }
-        accessReview.operatorAnswered();
-        await applyChoice(choice.action, "read", choice.value, ctx.cwd);
-        return;
       }
+      // Only now that reading the path is allowed may the agent learn it is
+      // missing; Pi would otherwise try other spellings of the name.
+      if (target.missing) return { block: true, reason: `Sandbox: "${requested}" does not exist.` };
+      return;
     }
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {

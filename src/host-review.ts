@@ -3,7 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -261,6 +261,42 @@ const persistentWrites: [RegExp, string][] = [
   [/(^|\/)\.pi(\/|$)/, "Pi or sandbox configuration"],
 ];
 
+// The same files and directories in the operator's home by location, with
+// their links resolved by the check, so editing a startup file's target under
+// another name (dotfiles/zsh/main.zsh behind ~/.zshrc) still counts.
+const startupFiles = [
+  ".bashrc",
+  ".bash_profile",
+  ".bash_login",
+  ".bash_logout",
+  ".profile",
+  ".zshrc",
+  ".zshenv",
+  ".zprofile",
+  ".zlogin",
+  ".zlogout",
+  ".login",
+  ".cshrc",
+  ".tcshrc",
+  ".config/fish",
+];
+const zshFiles = [".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout"];
+const serviceDirs = ["Library/LaunchAgents", ".config/autostart", ".config/systemd"];
+
+function homeLocations(home: string): [string[], string][] {
+  const zdotdir = process.env.ZDOTDIR;
+  return [
+    [
+      [
+        ...startupFiles.map((name) => join(home, name)),
+        ...(zdotdir ? zshFiles.map((name) => join(zdotdir, name)) : []),
+      ],
+      "shell startup file",
+    ],
+    [serviceDirs.map((name) => join(home, name)), "login item or service"],
+  ];
+}
+
 /**
  * A reason a network access must be shown to the operator: a command that
  * names credentials or pipes a download into a shell. Pass the whole command,
@@ -278,7 +314,11 @@ export function networkAlwaysAskReason(command: string) {
  * operator's call), credentials, and for writes anything under Pi's agent
  * directory (sandbox rules, extensions) or that runs code later.
  */
-export function fileAlwaysAskReason(action: FileAction, agentDir = getAgentDir()) {
+export function fileAlwaysAskReason(
+  action: FileAction,
+  agentDir = getAgentDir(),
+  home = homedir(),
+) {
   // Both the file opened and the path as given count: a link can give a
   // secret or a startup file (~/.zshrc -> dotfiles/zsh/main) an ordinary name,
   // or an ordinary name a secret target.
@@ -297,9 +337,10 @@ export function fileAlwaysAskReason(action: FileAction, agentDir = getAgentDir()
     matchesPatternLexically(written, [agentDir], cwd)
   )
     return "Pi or sandbox configuration";
-  return persistentWrites.find(
-    ([pattern]) => pattern.test(action.path) || pattern.test(written),
-  )?.[1];
+  return (
+    persistentWrites.find(([pattern]) => pattern.test(action.path) || pattern.test(written))?.[1] ??
+    homeLocations(home).find(([paths]) => matchesPattern(action.path, paths, cwd))?.[1]
+  );
 }
 
 // Codex's synchronous transcript profile, with tokens approximated as 4 bytes.

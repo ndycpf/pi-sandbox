@@ -298,9 +298,22 @@ test("tool paths Pi would rewrite, or whose target is unknown, are refused", (t)
     assert.ok(refused(join(root, "a\u00A0b.txt"), tool), `nbsp ${tool}`);
     assert.ok(refused(join(root, "Shot 9.41.00\u202FAM.png"), tool), `nnbsp ${tool}`);
   }
-  // A read of a missing name: Pi would try other spellings of it.
+  // A read of a missing name (Pi would try other spellings of it) is marked
+  // for refusal after the access check, never refused at once.
   writeFileSync(join(root, "Shot 9.41.00\u202FAM.png"), "");
-  assert.ok(refused(join(root, "Shot 9.41.00 AM.png"), "read"));
+  assert.deepEqual(resolveToolTarget(join(root, "Shot 9.41.00 AM.png"), cwd, "read"), {
+    path: join(root, "Shot 9.41.00 AM.png"),
+    requested: join(root, "Shot 9.41.00 AM.png"),
+    missing: true,
+  });
+  // Only file:// is a URL to Pi; "file:notes.txt" is an ordinary relative name.
+  for (const tool of ["read", "write", "edit"] as const) {
+    writeFileSync(join(cwd, "file:notes.txt"), "");
+    assert.deepEqual(resolveToolTarget("file:notes.txt", cwd, tool), {
+      path: join(cwd, "file:notes.txt"),
+      requested: join(cwd, "file:notes.txt"),
+    });
+  }
   // Plain paths resolve to the file opened, keeping the path as given.
   assert.deepEqual(resolveToolTarget("../outside.txt", cwd, "read"), {
     path: outside,
@@ -358,10 +371,22 @@ test("startup and secret files behind links go to the operator by either name", 
     };
   };
   const agentDir = join(root, "agent");
-  assert.equal(fileAlwaysAskReason(target(".zshrc", "write"), agentDir), "shell startup file");
-  assert.equal(fileAlwaysAskReason(target(".env", "read"), agentDir), "secret or credential file");
-  // The real file by its own name is ordinary.
-  assert.equal(fileAlwaysAskReason(target(real, "write"), agentDir), undefined);
+  const ask = (input: string, tool: "read" | "write") =>
+    fileAlwaysAskReason(target(input, tool), agentDir, home);
+  assert.equal(ask(".zshrc", "write"), "shell startup file");
+  assert.equal(ask(".env", "read"), "secret or credential file");
+  // The startup file's target under its own name still runs at the next shell.
+  assert.equal(ask(real, "write"), "shell startup file");
+  // A linked login-item directory, by its target.
+  mkdirSync(join(root, "dotfiles", "autostart"));
+  mkdirSync(join(home, ".config"));
+  symlinkSync(join(root, "dotfiles", "autostart"), join(home, ".config", "autostart"));
+  assert.equal(
+    ask(join(root, "dotfiles", "autostart", "x.desktop"), "write"),
+    "login item or service",
+  );
+  // Other files there are ordinary.
+  assert.equal(ask(join(root, "dotfiles", "notes.md"), "write"), undefined);
 });
 
 test("writes into a symlinked agent directory still go to the operator", (t) => {
@@ -735,3 +760,39 @@ test("each kind of prompt can be left to the operator", { skip: !sandboxed }, as
     f.resetPrompts();
   }
 });
+
+test(
+  "a read outside the rules does not reveal whether the file exists before it is allowed",
+  { skip: !sandboxed },
+  async (t) => {
+    let verdict: unknown = { outcome: "deny", rationale: "Not needed." };
+    let reviews = 0;
+    const f = await extensionFixture(t, async () => {
+      reviews++;
+      return JSON.stringify(verdict);
+    });
+    const present = join(f.root, "outside", "present.txt");
+    const absent = join(f.root, "outside", "absent.txt");
+    writeFileSync(present, "");
+    const strip = (reason: string, path: string) => reason.replaceAll(path, "<path>");
+    const a = await f.call("read", { path: present });
+    const b = await f.call("read", { path: absent });
+    assert.equal(a.block, true);
+    assert.equal(b.block, true);
+    assert.equal(strip(a.reason, present), strip(b.reason, absent));
+    assert.equal(reviews, 2);
+
+    // Once allowed, a missing file is refused rather than left to Pi's
+    // other-spelling lookup.
+    verdict = { outcome: "allow" };
+    assert.equal(await f.call("read", { path: present }), undefined);
+    const missing = await f.call("read", { path: absent });
+    assert.equal(missing.block, true);
+    assert.match(missing.reason, /does not exist/);
+    // Inside the rules it is refused at once, without a review.
+    const before = reviews;
+    const inside = await f.call("read", { path: join(f.root, "work", "nope.txt") });
+    assert.match(inside.reason, /does not exist/);
+    assert.equal(reviews, before);
+  },
+);

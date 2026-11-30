@@ -143,10 +143,12 @@ leave those commands unsandboxed.
 checked against the same filesystem policy. The path checked is the file the
 tool will open, with symlinks followed. Calls where that cannot be told for
 sure are refused before any rule or prompt: a path Pi would rewrite (a leading
-`@`, a non-breaking or other special space, a `file:` URL), a `read` of a path
-that does not exist (Pi would then try other spellings of the name, such as a
-macOS screenshot's), and a path through a symbolic link whose target does not
-exist or loops. Use the plain path, or `bash` for files whose real names
+`@`, a non-breaking or other special space, a `file://` URL), and a write or
+edit through a symbolic link whose target does not exist or loops. A `read` of
+a path that does not exist is refused too (Pi would otherwise try other
+spellings of the name, such as a macOS screenshot's), but only after the read
+is allowed, so a refusal never tells the agent whether a file exists outside
+its read rules. Use the plain path, or `bash` for files whose real names
 contain such spaces. The OS-level sandbox cannot cover
 these tools because they run directly in the Node.js process rather than in a
 subprocess.
@@ -453,7 +455,9 @@ It has the same read-only, offline `read` and `ls` checks.
 
 Some accesses always come to you whatever the reviewer would say. File paths
 are checked both as given and as the file they link to, so `~/.zshrc` linked
-to `dotfiles/zsh/main.zsh` still counts as a startup file:
+to `dotfiles/zsh/main.zsh` still counts as a startup file, and so does
+`dotfiles/zsh/main.zsh` itself (the startup files and login-item directories
+in your home, and in `$ZDOTDIR`, are also matched by where they link to):
 
 - reads and writes of secret or credential files (the same list the reviewer
   itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`, Pi's `auth.json`

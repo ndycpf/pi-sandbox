@@ -14,7 +14,7 @@ import {
   resolveHostReviewConfig,
   type Reviewer,
   type ReviewThinking,
-  reviewCommand,
+  reviewAction,
   transcriptRecords,
   truncateText,
 } from "./host-review.ts";
@@ -168,18 +168,18 @@ export function createAccessReview(
   };
 
   return {
-    /** Whether `kind` prompts go to the reviewer first right now. */
-    reviews(ctx: ExtensionContext, kind: AccessKind) {
-      const review = config(ctx.cwd);
-      return review.mode === "auto" && !!review.model && review[kind] && !session.paused;
-    },
-    /**
-     * Review one blocked call. Only runs where the operator could be asked
-     * instead, since the reviewer can hand the decision back.
-     */
+    /** Review one call that would prompt; "ask" means show the prompt. */
     async review(ctx: ExtensionContext, call: AccessCall): Promise<AccessReviewResult> {
       const review = config(ctx.cwd);
-      if (!this.reviews(ctx, kindOf(call)) || !ctx.hasUI) return { decision: "ask" };
+      // Only where the operator could be asked instead.
+      if (
+        review.mode !== "auto" ||
+        !review.model ||
+        !review[kindOf(call)] ||
+        session.paused ||
+        !ctx.hasUI
+      )
+        return { decision: "ask" };
       const active = session;
       const action = accessAction(call, ctx.cwd);
       const signals = [active.lifetime.signal];
@@ -188,8 +188,8 @@ export function createAccessReview(
       const cancelled = { decision: "deny" as const, reason: "Review cancelled." };
       let verdict;
       try {
-        verdict = await reviewCommand(
-          makeReviewer(ctx, review.model!, review.thinking),
+        verdict = await reviewAction(
+          makeReviewer(ctx, review.model, review.thinking),
           review,
           action,
           transcriptRecords(ctx.sessionManager?.getBranch?.() ?? []),

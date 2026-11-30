@@ -474,12 +474,26 @@ export function parseAssessment(text: string): Assessment {
   };
 }
 
+/** Which instructions the reviewer gets for `action`. */
+export function actionKind(action: ReviewAction): ActionKind {
+  return action.tool === "host_bash" || action.tool === "network_access"
+    ? action.tool
+    : "file_access";
+}
+
+/** A reason `action` must be shown to the operator whatever the reviewer says. */
+export function forcedAskReason(action: ReviewAction) {
+  if (action.tool === "host_bash") return alwaysAskReason(action.command.at(-1) ?? "");
+  if (action.tool === "network_access") return networkAlwaysAskReason(action);
+  return fileAlwaysAskReason(action);
+}
+
 /**
- * Ask the reviewer about one planned action. Never throws unless `cancel`
- * fires: errors, timeouts and unparseable answers become "ask", so the
+ * Ask the reviewer about one planned action (a host command, a file access or
+ * a network access). Never throws unless `cancel` fires: errors, timeouts and unparseable answers become "ask", so the
  * operator decides.
  */
-export async function reviewCommand(
+export async function reviewAction(
   reviewer: Reviewer,
   config: HostReviewConfig,
   action: ReviewAction,
@@ -487,12 +501,7 @@ export async function reviewCommand(
   exec: ReviewExec | undefined,
   cancel: AbortSignal,
 ): Promise<Verdict> {
-  const forced =
-    action.tool === "host_bash"
-      ? alwaysAskReason(action.command.at(-1) ?? "")
-      : action.tool === "network_access"
-        ? networkAlwaysAskReason(action)
-        : fileAlwaysAskReason(action);
+  const forced = forcedAskReason(action);
   if (forced) return { decision: "ask", reason: `Always needs the operator: ${forced}.` };
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(config.timeoutSeconds * 1000)]);
   let stop: (() => void) | undefined;
@@ -504,14 +513,7 @@ export async function reviewCommand(
   const tools = new ReviewToolRunner(action.cwd, exec, config.binaries);
   const checks = () => (tools.history.length ? { checks: tools.history } : {});
   try {
-    const system = reviewSystemPrompt(
-      config,
-      action.tool === "host_bash"
-        ? "host_bash"
-        : action.tool === "network_access"
-          ? "network_access"
-          : "file_access",
-    );
+    const system = reviewSystemPrompt(config, actionKind(action));
     const text = await Promise.race([
       reviewer(system, reviewRequest(records, action), signal, tools),
       aborted,

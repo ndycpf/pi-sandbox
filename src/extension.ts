@@ -33,6 +33,7 @@ import {
 import { registerHostBash } from "./host-bash.ts";
 import {
   canonicalizePath,
+  decideWritePolicy,
   domainIsAllowed,
   extractDomainsFromCommand,
   matchesPattern,
@@ -542,22 +543,22 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     if (sandboxInitialized && !config.network?.disabled && bashCommand !== undefined) {
       for (const domain of extractDomainsFromCommand(bashCommand)) {
         if (!domainIsAllowed(domain, effectiveDomains(ctx.cwd))) {
-          // A denied domain stays blocked by the proxy whatever is granted.
-          const denied = domainIsAllowed(domain, config.network?.deniedDomains ?? []);
-          const verdict = denied
-            ? ({ decision: "ask" } as const)
-            : await accessReview.review(ctx, {
-                tool: "network_access",
-                host: domain,
-                via: event.toolName,
-                command: bashCommand,
-              });
-          if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
-          if (verdict.decision === "allow") {
-            // The sandbox proxy enforces allowedDomains, so letting the command
-            // through needs a grant: this exact host, for this session only.
-            await applyChoice("session", "domain", domain, ctx.cwd);
-            continue;
+          // A denied domain stays blocked by the proxy whatever is granted,
+          // so it is left to the operator, as before.
+          if (!domainIsAllowed(domain, config.network?.deniedDomains ?? [])) {
+            const verdict = await accessReview.review(ctx, {
+              tool: "network_access",
+              host: domain,
+              via: event.toolName,
+              command: bashCommand,
+            });
+            if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
+            if (verdict.decision === "allow") {
+              // The sandbox proxy enforces allowedDomains, so letting the command
+              // through needs a grant: this exact host, for this session only.
+              await applyChoice("session", "domain", domain, ctx.cwd);
+              continue;
+            }
           }
           const choice = await promptDomainBlock(
             pi,
@@ -603,18 +604,19 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
             path,
             edits: (event.input as { edits: { oldText: string; newText: string }[] }).edits,
           };
-      let reviewDenial: string | undefined;
+      const allowWrite = effectiveWritePaths(ctx.cwd);
+      const denyWrite = config.filesystem?.denyWrite ?? [];
+      // Only a call that would prompt is reviewed; denyWrite is never reviewed.
+      if (decideWritePolicy(path, allowWrite, denyWrite, ctx.cwd) === "prompt") {
+        const verdict = await accessReview.review(ctx, call);
+        if (verdict.decision === "allow") return;
+        if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
+      }
       const writePermission = await resolveWritePermission({
         path,
-        allowWrite: effectiveWritePaths(ctx.cwd),
-        denyWrite: config.filesystem?.denyWrite ?? [],
+        allowWrite,
+        denyWrite,
         baseCwd: ctx.cwd,
-        // denyWrite is decided before this runs and is never reviewed.
-        review: async () => {
-          const verdict = await accessReview.review(ctx, call);
-          if (verdict.decision === "deny") reviewDenial = verdict.reason;
-          return verdict.decision;
-        },
         prompt: async (path) => {
           const choice = await promptWriteBlock(
             pi,
@@ -627,10 +629,6 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
         },
         saveWritePermission: (choice, value) => applyChoice(choice, "write", value, ctx.cwd),
       });
-      if (writePermission.action === "reviewed") return;
-      if (writePermission.action === "review-denied") {
-        return { block: true, reason: reviewDenial! };
-      }
       if (writePermission.action === "deny") {
         return {
           block: true,

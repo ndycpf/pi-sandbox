@@ -25,7 +25,7 @@ import {
   modelReviewer,
   type Reviewer,
   type ReviewThinking,
-  reviewCommand,
+  reviewAction,
   transcriptRecords,
 } from "./host-review.ts";
 import { OutputTail } from "./output-tail.ts";
@@ -405,7 +405,7 @@ export function registerHostBash(
               : { timeout_seconds: options.timeoutSeconds }),
             output_to_agent: outputPolicy(options),
           };
-          const verdict = await reviewCommand(
+          const verdict = await reviewAction(
             makeReviewer(ctx, review.model, review.thinking),
             review,
             action,

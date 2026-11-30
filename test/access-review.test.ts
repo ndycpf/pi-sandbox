@@ -10,6 +10,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
 } from "node:fs";
 import { writeFileSync } from "node:fs";
@@ -34,7 +35,7 @@ import {
 } from "../src/access-review.ts";
 import { mergeConfigLayers, DEFAULT_CONFIG } from "../src/config.ts";
 import { createSandboxExtension } from "../src/extension.ts";
-import { readOperations as createReadOperations } from "../src/file-tools.ts";
+import { Bound, createUnder, readOperations as createReadOperations } from "../src/file-tools.ts";
 import { reviewInstructions } from "../src/host-review-prompt.ts";
 import { isSecretPath, secretDenyPaths } from "../src/host-review-tools.ts";
 import {
@@ -882,4 +883,115 @@ test(
 test("the read tool keeps Pi's ranged streaming", () => {
   const ops = createReadOperations({} as ExtensionContext, async () => {}, {}, undefined as never);
   assert.equal(typeof ops.createReadStream, "function");
+});
+
+for (const mode of ["proc", "cwd"] as const) {
+  test(
+    `new files are made in the checked directory even if its path is swapped (${mode})`,
+    { skip: mode === "proc" && !existsSync("/proc/self/fd") },
+    (t) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-create-")));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const base = join(root, "base");
+      const outside = join(root, "outside");
+      mkdirSync(base);
+      mkdirSync(outside);
+      const home = process.cwd();
+      const checked = statSync(base);
+      // Halfway through, the checked directory moves away and its path
+      // becomes a link to a directory outside the approval.
+      const fd = createUnder(base, checked, ["a", "b", "new.txt"], base, mode, {
+        afterMkdir: (name) => {
+          if (name !== "a") return;
+          renameSync(base, join(root, "moved"));
+          symlinkSync(outside, base);
+        },
+      });
+      writeFileSync(fd, "x");
+      assert.deepEqual(readdirSync(outside), []);
+      assert.equal(readFileSync(join(root, "moved", "a", "b", "new.txt"), "utf8"), "x");
+      assert.equal(process.cwd(), home);
+
+      // Swapped before the first step: nothing is made anywhere.
+      const again = join(root, "again");
+      mkdirSync(again);
+      const before = statSync(again);
+      rmSync(again, { recursive: true });
+      symlinkSync(outside, again);
+      assert.throws(
+        () => createUnder(again, before, ["c", "new.txt"], again, mode),
+        /changed while it was being opened/,
+      );
+      assert.deepEqual(readdirSync(outside), []);
+      assert.equal(process.cwd(), home);
+
+      // A directory replaced by a link right after it is made is not entered.
+      const third = join(root, "third");
+      mkdirSync(third);
+      assert.throws(
+        () =>
+          createUnder(third, statSync(third), ["d", "new.txt"], third, mode, {
+            afterMkdir: (name) => {
+              rmSync(join(third, name), { recursive: true });
+              symlinkSync(outside, join(third, name));
+            },
+          }),
+        /changed while it was being opened/,
+      );
+      assert.deepEqual(readdirSync(outside), []);
+      assert.equal(process.cwd(), home);
+    },
+  );
+}
+
+test("a read's descriptor is closed only after its reads in flight finish", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-bound-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "big.txt");
+  const data = Buffer.alloc(8 * 1024 * 1024, "a");
+  writeFileSync(file, data);
+  const open = async (signal?: AbortSignal) => {
+    const bound = new Bound(signal);
+    const ops = createReadOperations({} as ExtensionContext, async () => {}, {}, bound);
+    await ops.access(file);
+    return { bound, ops };
+  };
+
+  // Ended while a read runs: the read finishes on the right file first.
+  {
+    const { bound, ops } = await open();
+    const order: string[] = [];
+    const reading = ops.readFile(file).then((buffer) => {
+      order.push("read");
+      return buffer;
+    });
+    await bound.close().then(() => order.push("closed"));
+    assert.deepEqual(order, ["read", "closed"]);
+    assert.equal((await reading).length, data.length);
+    await assert.rejects(ops.readFile(file), /no longer open/);
+  }
+
+  // Aborted: the read stops between chunks, then the descriptor is closed.
+  {
+    const abort = new AbortController();
+    const { bound, ops } = await open(abort.signal);
+    const order: string[] = [];
+    const reading = ops.readFile(file).catch((error: Error) => {
+      order.push(error.message);
+    });
+    abort.abort();
+    await bound.close().then(() => order.push("closed"));
+    await reading;
+    assert.deepEqual(order, ["Operation aborted", "closed"]);
+  }
+
+  // A stream left mid-way is stopped before the descriptor is closed.
+  {
+    const { bound, ops } = await open();
+    const chunks = ops.createReadStream!(file, {})[Symbol.asyncIterator]();
+    assert.equal((await chunks.next()).done, false);
+    await bound.close();
+    const rest = await chunks.next().catch((error: Error) => error);
+    assert.ok(!(rest instanceof Error && /EBADF/.test(rest.message)));
+  }
 });

@@ -149,13 +149,18 @@ file. Replacing a symlink while a prompt or a review is pending therefore
 cannot redirect an approval to another file. A write identifies the existing
 directory it is about before the decision, and afterwards creates any missing
 directories and the file only inside that same directory, without following
-links (on Linux through the directory's descriptor; on macOS by re-checking
-the path after each step, which leaves a very short window). If the directory
-was replaced meanwhile, the write is refused and nothing is created. Write and
+links. Each name is resolved against the directory just verified, never
+against a path that could be swapped: on Linux through the directory's
+descriptor, and elsewhere (Node has no descriptor-relative create there) by
+changing the process into that directory for the few synchronous steps of the
+create and back again. If the directory was replaced before the create, the
+write is refused and nothing is created; if it is moved during the create, the
+file still lands in the directory that was checked. Write and
 edit only change regular files (a named pipe or device is refused rather than
 waited on), and a write or edit through a symbolic link whose target does not
 exist or loops is refused. Ranged reads stream from the checked file as Pi's
-own read does. A `read` of a missing file outside
+own read does. A read's file stays open until every read through it has
+finished, even when the call is cancelled. A `read` of a missing file outside
 the read rules is checked like any other, so the error that it does not exist
 comes only after the read is allowed. The OS-level sandbox cannot cover these
 tools because they run directly in the Node.js process rather than in a

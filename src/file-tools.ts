@@ -1,7 +1,6 @@
 import {
   closeSync,
   constants,
-  createReadStream,
   existsSync,
   fstatSync,
   ftruncateSync,
@@ -14,7 +13,7 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -78,10 +77,13 @@ function openIdentified(path: string, flags: number) {
 
 const readAt = promisify(read);
 
-async function readAll(fd: number): Promise<Buffer> {
+const aborted = () => new Error("Operation aborted");
+
+async function readAll(fd: number, signal?: AbortSignal): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let position = 0;
   for (;;) {
+    if (signal?.aborted) throw aborted();
     const chunk = Buffer.allocUnsafe(64 * 1024);
     const { bytesRead } = await readAt(fd, chunk, 0, chunk.length, position);
     if (bytesRead === 0) break;
@@ -91,23 +93,17 @@ async function readAll(fd: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/**
- * Pi's ranged read, from the checked descriptor: a regular file up to its
- * size, anything else until EOF, as Pi's own stream does.
- */
-async function* streamFrom(fd: number, signal?: AbortSignal): AsyncIterable<Uint8Array> {
-  const stats = fstatSync(fd);
-  const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
-  const stream = createReadStream("", { fd, start: 0, end, autoClose: false, signal });
-  for await (const chunk of stream) yield chunk as Buffer;
-}
-
 const notRegular = (path: string) => new Refused(`Sandbox: refused "${path}": not a regular file.`);
 
-// On Linux a directory descriptor can be used as a path prefix, so files are
-// created in the very directory that was checked. Elsewhere the checked path
-// is re-verified after each step.
-const fdPath = existsSync("/proc/self/fd") ? (fd: number) => `/proc/self/fd/${fd}` : undefined;
+/** How new directories and the file are created under the checked directory. */
+export type CreateMode = "proc" | "cwd";
+
+// On Linux a directory descriptor can be used as a path prefix
+// (/proc/self/fd/N/name). Node has no other descriptor-relative create, so
+// elsewhere the process briefly changes into the checked directory: the
+// working directory, like a descriptor, stays that directory whatever later
+// happens to its path.
+const defaultMode: CreateMode = existsSync("/proc/self/fd") ? "proc" : "cwd";
 
 /** The nearest existing directory of a resolved target, and the names below it to create. */
 function existingBase(real: string) {
@@ -126,44 +122,94 @@ function existingBase(real: string) {
 
 const sameFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
 
-/**
- * Create (or open) `names` under the checked directory `dir`, whose identity
- * was recorded as `checked` before the decision. Nothing is created unless
- * `dir` is still that directory, and no link is followed below it; on Linux
- * every step goes through the descriptor of the directory just checked.
- * Returns the descriptor of the final file, a regular file opened for writing.
- */
-function createUnder(dir: string, checked: Stats, names: string[], path: string) {
+/** A position in the directory tree that names are resolved against. */
+type Cursor = {
+  /** The current directory. */
+  stat(): Stats;
+  /** `name` inside the current directory. */
+  at(name: string): string;
+  /** Move into `name`, a directory inside the current one. */
+  enter(name: string): void;
+  done(): void;
+};
+
+function procCursor(dir: string): Cursor {
   let dirFd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
-  let current = dir;
-  const verify = () => {
-    // Without descriptor-relative paths, the directory must still be reached
-    // by its symlink-free name.
-    if (!fdPath && realpathSync.native(current) !== current) throw changed(path);
-  };
-  try {
-    if (!sameFile(fstatSync(dirFd), checked) || (!fdPath && realpathSync.native(dir) !== dir))
-      throw changed(path);
-    const under = (name: string) => (fdPath ? `${fdPath(dirFd)}/${name}` : join(current, name));
-    for (const name of names.slice(0, -1)) {
-      try {
-        mkdirSync(under(name));
-      } catch (error) {
-        if ((error as { code?: string }).code !== "EEXIST") throw error;
-      }
+  return {
+    stat: () => fstatSync(dirFd),
+    at: (name) => `/proc/self/fd/${dirFd}/${name}`,
+    enter(name) {
       const next = openSync(
-        under(name),
+        `/proc/self/fd/${dirFd}/${name}`,
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
       );
       closeSync(dirFd);
       dirFd = next;
-      current = join(current, name);
-      verify();
+    },
+    done: () => closeSync(dirFd),
+  };
+}
+
+// Every step runs synchronously, so no other JavaScript runs while the
+// working directory is changed, and it is always changed back.
+function cwdCursor(dir: string, path: string): Cursor {
+  let home: string;
+  try {
+    home = process.cwd();
+    process.chdir(dir);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ERR_WORKER_UNSUPPORTED_OPERATION")
+      throw new Refused(`Sandbox: refused "${path}": cannot create it safely in a worker thread.`);
+    throw error;
+  }
+  return {
+    stat: () => statSync("."),
+    at: (name) => name,
+    enter: (name) => process.chdir(name),
+    done: () => process.chdir(home),
+  };
+}
+
+export type CreateHooks = {
+  /** Called after each missing directory is made (tests swap paths here). */
+  afterMkdir?: (name: string) => void;
+};
+
+/**
+ * Create (or open) `names` under the checked directory `dir`, whose identity
+ * was recorded as `checked` before the decision. Every step resolves names
+ * against the directory just verified, never against a path that could have
+ * been swapped since: nothing is created unless `dir` is still that
+ * directory, and no link is followed below it. Returns the descriptor of the
+ * final file, a regular file opened for writing.
+ */
+export function createUnder(
+  dir: string,
+  checked: Stats,
+  names: string[],
+  path: string,
+  mode: CreateMode = defaultMode,
+  hooks: CreateHooks = {},
+) {
+  const cursor = mode === "proc" ? procCursor(dir) : cwdCursor(dir, path);
+  try {
+    if (!sameFile(cursor.stat(), checked)) throw changed(path);
+    for (const name of names.slice(0, -1)) {
+      try {
+        mkdirSync(cursor.at(name));
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+      }
+      hooks.afterMkdir?.(name);
+      const named = lstatSync(cursor.at(name));
+      if (!named.isDirectory()) throw changed(path);
+      cursor.enter(name);
+      if (!sameFile(cursor.stat(), named)) throw changed(path);
     }
     let fd: number;
     try {
       fd = openSync(
-        under(names.at(-1)!),
+        cursor.at(names.at(-1)!),
         constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
     } catch (error) {
@@ -174,14 +220,13 @@ function createUnder(dir: string, checked: Stats, names: string[], path: string)
     }
     try {
       if (!fstatSync(fd).isFile()) throw notRegular(path);
-      verify();
       return fd;
     } catch (error) {
       closeSync(fd);
       throw error;
     }
   } finally {
-    closeSync(dirFd);
+    cursor.done();
   }
 }
 
@@ -197,18 +242,95 @@ function replaceContents(fd: number, content: string) {
 const isMissing = (error: unknown) =>
   ["ENOENT", "ENOTDIR", "ELOOP"].includes((error as { code?: string })?.code ?? "");
 
-/** Per-call state: the one path the tool uses, and its open descriptor. */
-class Bound {
-  fd?: number;
+/**
+ * Per-call state: the one path the tool uses, and its open descriptor. The
+ * descriptor is closed once, by `close`, after every read through it has
+ * finished; Pi's tool can give up on an abort while a read is still running.
+ */
+export class Bound {
   path?: string;
+  #fd?: number;
+  #closing = false;
+  #pending = new Set<Promise<unknown>>();
+
+  constructor(readonly signal?: AbortSignal) {}
+
   /** Pi asks for one path per call; anything else is refused. */
   check(path: string) {
     if (this.path !== undefined && path !== this.path)
       throw new Refused(`Sandbox: refused "${path}": not the path this call was allowed.`);
   }
-  close() {
-    if (this.fd !== undefined) closeSync(this.fd);
-    this.fd = undefined;
+
+  #ended(path: string) {
+    return new Refused(`Sandbox: "${path}" is no longer open: the call ended.`);
+  }
+
+  /** Fails once the call has ended. */
+  ensureOpen(path: string) {
+    if (this.#closing) throw this.#ended(path);
+  }
+
+  /** Take over a descriptor just opened for this call. */
+  adopt(fd: number, path: string) {
+    if (this.#closing) {
+      closeSync(fd);
+      throw this.#ended(path);
+    }
+    this.#fd = fd;
+  }
+
+  /** The descriptor, for use that finishes before the caller returns. */
+  fd(path: string) {
+    this.check(path);
+    this.ensureOpen(path);
+    if (this.#fd === undefined) throw new Refused(`Sandbox: "${path}" was not opened.`);
+    return this.#fd;
+  }
+
+  #track(work: Promise<unknown>) {
+    this.#pending.add(work);
+    const done = () => this.#pending.delete(work);
+    work.then(done, done);
+  }
+
+  /** Asynchronous use of the descriptor; `close` waits for it. */
+  use<T>(path: string, op: (fd: number) => Promise<T>): Promise<T> {
+    let work: Promise<T>;
+    try {
+      work = op(this.fd(path));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    this.#track(work);
+    return work;
+  }
+
+  /**
+   * Pi's ranged read, from the descriptor: a regular file up to its size,
+   * anything else until EOF, as Pi's own stream does. Each chunk is read like
+   * any other use, so ending the call never closes the descriptor under a read.
+   */
+  async *stream(path: string, signal?: AbortSignal): AsyncIterable<Uint8Array> {
+    const stats = fstatSync(this.fd(path));
+    const size = stats.isFile() ? stats.size : Infinity;
+    let position = 0;
+    while (position < size) {
+      if (signal?.aborted || this.signal?.aborted) throw aborted();
+      const length = Math.min(64 * 1024, size - position);
+      const chunk = Buffer.allocUnsafe(length);
+      const { bytesRead } = await this.use(path, (fd) => readAt(fd, chunk, 0, length, position));
+      if (bytesRead === 0) return;
+      position += bytesRead;
+      yield chunk.subarray(0, bytesRead);
+    }
+  }
+
+  /** End the call: no new use starts, and the descriptor is closed when the last one is done. */
+  async close() {
+    this.#closing = true;
+    while (this.#pending.size) await Promise.allSettled(this.#pending);
+    if (this.#fd !== undefined) closeSync(this.#fd);
+    this.#fd = undefined;
   }
 }
 
@@ -218,14 +340,10 @@ export function readOperations(
   params: { offset?: number; limit?: number },
   bound: Bound,
 ): ReadOperations {
-  const fd = (path: string) => {
-    bound.check(path);
-    if (bound.fd === undefined) throw new Refused(`Sandbox: "${path}" was not opened.`);
-    return bound.fd;
-  };
   return {
     async access(path) {
       bound.check(path);
+      bound.ensureOpen(path);
       bound.path = path;
       let opened;
       try {
@@ -238,18 +356,20 @@ export function readOperations(
         await authorize(ctx, { tool: "read", path: target, requested: path, ...params });
         throw error;
       }
-      bound.fd = opened.fd;
+      bound.adopt(opened.fd, path);
       await authorize(ctx, { tool: "read", path: opened.real, requested: path, ...params });
     },
-    async readFile(path) {
-      return readAll(fd(path));
+    readFile(path) {
+      return bound.use(path, (fd) => readAll(fd, bound.signal));
     },
     createReadStream(path, { signal }) {
-      return streamFrom(fd(path), signal);
+      return bound.stream(path, signal);
     },
-    async detectImageMimeType(path) {
+    detectImageMimeType(path) {
       // The descriptor's file, by a path that cannot be swapped.
-      return detectSupportedImageMimeTypeFromFile(`/dev/fd/${fd(path)}`).catch(() => null);
+      return bound.use(path, (fd) =>
+        detectSupportedImageMimeTypeFromFile(`/dev/fd/${fd}`).catch(() => null),
+      );
     },
   };
 }
@@ -265,6 +385,7 @@ function writeOperations(
     async mkdir() {},
     async writeFile(path, text) {
       bound.check(path);
+      bound.ensureOpen(path);
       bound.path = path;
       const real = realTarget(path);
       if (real === undefined) throw unknownTarget(path);
@@ -273,8 +394,9 @@ function writeOperations(
       const checked = statSync(dir);
       if (!checked.isDirectory()) throw new Refused(`Sandbox: refused "${path}": not a directory.`);
       await authorize(ctx, { tool: "write", path: real, requested: path, content });
-      bound.fd = createUnder(dir, checked, names, path);
-      replaceContents(bound.fd, text);
+      bound.ensureOpen(path);
+      bound.adopt(createUnder(dir, checked, names, path), path);
+      replaceContents(bound.fd(path), text);
     },
   };
 }
@@ -285,14 +407,10 @@ function editOperations(
   edits: { oldText: string; newText: string }[],
   bound: Bound,
 ): EditOperations {
-  const fd = (path: string) => {
-    bound.check(path);
-    if (bound.fd === undefined) throw new Refused(`Sandbox: "${path}" was not opened.`);
-    return bound.fd;
-  };
   return {
     async access(path) {
       bound.check(path);
+      bound.ensureOpen(path);
       bound.path = path;
       let opened;
       try {
@@ -304,15 +422,15 @@ function editOperations(
         await authorize(ctx, { tool: "edit", path: target, requested: path, edits });
         throw error;
       }
-      bound.fd = opened.fd;
+      bound.adopt(opened.fd, path);
       if (!fstatSync(opened.fd).isFile()) throw notRegular(path);
       await authorize(ctx, { tool: "edit", path: opened.real, requested: path, edits });
     },
-    async readFile(path) {
-      return readAll(fd(path));
+    readFile(path) {
+      return bound.use(path, (fd) => readAll(fd, bound.signal));
     },
     async writeFile(path, text) {
-      replaceContents(fd(path), text);
+      replaceContents(bound.fd(path), text);
     },
   };
 }
@@ -338,7 +456,7 @@ export function registerFileTools(
     async execute(id, params, signal, onUpdate, ctx) {
       if (!active(ctx))
         return createReadToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
-      const bound = new Bound();
+      const bound = new Bound(signal);
       try {
         const operations = readOperations(
           ctx,
@@ -354,7 +472,7 @@ export function registerFileTools(
           ctx,
         );
       } finally {
-        bound.close();
+        await bound.close();
       }
     },
   });
@@ -364,7 +482,7 @@ export function registerFileTools(
     async execute(id, params, signal, onUpdate, ctx) {
       if (!active(ctx))
         return createWriteToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
-      const bound = new Bound();
+      const bound = new Bound(signal);
       try {
         const operations = writeOperations(ctx, authorize, params.content, bound);
         return await createWriteToolDefinition(ctx.cwd, { operations }).execute(
@@ -375,7 +493,7 @@ export function registerFileTools(
           ctx,
         );
       } finally {
-        bound.close();
+        await bound.close();
       }
     },
   });
@@ -385,7 +503,7 @@ export function registerFileTools(
     async execute(id, params, signal, onUpdate, ctx) {
       if (!active(ctx))
         return createEditToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
-      const bound = new Bound();
+      const bound = new Bound(signal);
       try {
         const edits = Array.isArray(params.edits) ? params.edits : [];
         const operations = editOperations(ctx, authorize, edits, bound);
@@ -397,7 +515,7 @@ export function registerFileTools(
           ctx,
         );
       } finally {
-        bound.close();
+        await bound.close();
       }
     },
   });

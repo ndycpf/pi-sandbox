@@ -57,10 +57,13 @@ export function resolveAccessReviewConfig(value: unknown): AccessReviewConfig {
   };
 }
 
+/** `path` is the file the tool opens; `requested` the path as given, made absolute. */
+type FileTarget = { path: string; requested?: string };
+
 export type AccessCall =
-  | { tool: "read"; path: string; offset?: number; limit?: number }
-  | { tool: "write"; path: string; content: string }
-  | { tool: "edit"; path: string; edits: { oldText: string; newText: string }[] }
+  | ({ tool: "read"; offset?: number; limit?: number } & FileTarget)
+  | ({ tool: "write"; content: string } & FileTarget)
+  | ({ tool: "edit"; edits: { oldText: string; newText: string }[] } & FileTarget)
   | { tool: "network_access"; host: string; via: string; command: string };
 
 const kindOf = (call: AccessCall): AccessKind =>
@@ -80,6 +83,7 @@ export function accessAction(call: AccessCall, cwd: string): FileAction | Networ
   const base = {
     tool: call.tool,
     path: call.path,
+    ...(call.requested && call.requested !== call.path && { requested_path: call.requested }),
     cwd,
     sandbox_permissions: "require_escalated" as const,
     outside: call.tool === "read" ? ("allowRead" as const) : ("allowWrite" as const),

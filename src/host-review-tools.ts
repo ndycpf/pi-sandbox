@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { canonicalizePath, matchesPattern } from "./policy.ts";
+import { canonicalizePath, matchesPattern, matchesPatternLexically } from "./policy.ts";
 
 /** One reviewer command: `shell -c command` in `cwd`, with extra paths the sandbox must deny. */
 export type ReviewRequest = { command: string; cwd: string; shell: string; denyRead: string[] };
@@ -151,8 +151,18 @@ export function secretDenyPaths(cwd: string, limit = maxWalkEntries) {
   return { paths: [...new Set(paths)], complete: !pending.length && seen < limit };
 }
 
-/** Whether `path`, after resolving symlinks, is a secret file the reviewer must not read. */
-export function isSecretPath(path: string, cwd: string) {
+/**
+ * Whether `path`, after resolving symlinks, is a secret file the reviewer must
+ * not read. With `asWritten`, the path is judged as given instead, without
+ * following its links (a secret's name on a link to an ordinary-looking file).
+ */
+export function isSecretPath(path: string, cwd: string, asWritten = false) {
+  if (asWritten) {
+    return (
+      matchesPatternLexically(path, secretPaths(), cwd) ||
+      secretNames.some((name) => name.test(basename(path)))
+    );
+  }
   const real = canonicalizePath(path, cwd);
   return (
     matchesPattern(real, secretPaths(), cwd) ||

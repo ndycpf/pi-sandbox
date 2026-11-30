@@ -18,7 +18,7 @@ import {
   ReviewToolRunner,
   reviewTools,
 } from "./host-review-tools.ts";
-import { canonicalizePath, matchesPattern } from "./policy.ts";
+import { matchesPattern, matchesPatternLexically } from "./policy.ts";
 
 export type HostReviewConfig = {
   /** "human" prompts for every call; "auto" asks an LLM reviewer first. */
@@ -165,8 +165,10 @@ export type PlannedAction = {
  */
 export type FileAction = {
   tool: "read" | "write" | "edit";
-  /** Resolved absolute path, symlinks followed. */
+  /** Resolved absolute path, symlinks followed: the file the tool opens. */
   path: string;
+  /** The path as the agent gave it, made absolute, when its links lead elsewhere. */
+  requested_path?: string;
   cwd: string;
   sandbox_permissions: "require_escalated";
   /** The rule list the path is outside of. */
@@ -277,14 +279,27 @@ export function networkAlwaysAskReason(command: string) {
  * directory (sandbox rules, extensions) or that runs code later.
  */
 export function fileAlwaysAskReason(action: FileAction, agentDir = getAgentDir()) {
-  if (isSecretPath(action.path, action.cwd) || credentials.test(action.path))
+  // Both the file opened and the path as given count: a link can give a
+  // secret or a startup file (~/.zshrc -> dotfiles/zsh/main) an ordinary name,
+  // or an ordinary name a secret target.
+  const { cwd } = action;
+  const written = action.requested_path ?? action.path;
+  if (
+    isSecretPath(action.path, cwd) ||
+    isSecretPath(written, cwd, true) ||
+    credentials.test(action.path) ||
+    credentials.test(written)
+  )
     return "secret or credential file";
   if (action.tool === "read") return undefined;
-  // `action.path` has its symlinks resolved, so the agent directory must too:
-  // ~/.pi/agent may be a link to a directory elsewhere.
-  if (matchesPattern(action.path, [canonicalizePath(agentDir, action.cwd)], action.cwd))
+  if (
+    matchesPattern(action.path, [agentDir], cwd) ||
+    matchesPatternLexically(written, [agentDir], cwd)
+  )
     return "Pi or sandbox configuration";
-  return persistentWrites.find(([pattern]) => pattern.test(action.path))?.[1];
+  return persistentWrites.find(
+    ([pattern]) => pattern.test(action.path) || pattern.test(written),
+  )?.[1];
 }
 
 // Codex's synchronous transcript profile, with tokens approximated as 4 bytes.

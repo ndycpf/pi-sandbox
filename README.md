@@ -141,9 +141,13 @@ leave those commands unsandboxed.
 
 **Read, write, and edit tool calls** are intercepted before execution and
 checked against the same filesystem policy. The path checked is the file the
-tool will open, resolved the way Pi does it (a leading `@` stripped, Unicode
-spaces normalized, `file://` URLs, and for `read` the macOS spellings it falls
-back to), with symlinks followed. The OS-level sandbox cannot cover
+tool will open, with symlinks followed. Calls where that cannot be told for
+sure are refused before any rule or prompt: a path Pi would rewrite (a leading
+`@`, a non-breaking or other special space, a `file:` URL), a `read` of a path
+that does not exist (Pi would then try other spellings of the name, such as a
+macOS screenshot's), and a path through a symbolic link whose target does not
+exist or loops. Use the plain path, or `bash` for files whose real names
+contain such spaces. The OS-level sandbox cannot cover
 these tools because they run directly in the Node.js process rather than in a
 subprocess.
 
@@ -447,7 +451,9 @@ It has the same read-only, offline `read` and `ls` checks.
   enough user authorization, shows you the normal permission prompt, where
   you can still grant a session, project or global rule.
 
-Some accesses always come to you whatever the reviewer would say:
+Some accesses always come to you whatever the reviewer would say. File paths
+are checked both as given and as the file they link to, so `~/.zshrc` linked
+to `dotfiles/zsh/main.zsh` still counts as a startup file:
 
 - reads and writes of secret or credential files (the same list the reviewer
   itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`, Pi's `auth.json`

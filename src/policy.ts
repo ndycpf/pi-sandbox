@@ -1,7 +1,6 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, resolve } from "node:path";
 
 export function decideWritePolicy(
   path: string,
@@ -88,46 +87,77 @@ function expandPath(filePath: string, baseCwd: string = process.cwd()): string {
   return resolve(baseCwd, filePath.replace(/^~(?=$|\/)/, homedir()));
 }
 
-// Pi's path normalization for its read, write and edit tools (Pi 1.5.2,
-// core/tools/path-utils.ts and utils/paths.ts), reproduced because the package
-// does not export it: the permission check must judge the file the tool opens.
-const unicodeSpaces = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+// Inputs Pi's read, write and edit tools rewrite before opening them (Pi
+// 1.5.2 strips a leading @, turns these spaces into ordinary ones and accepts
+// file: URLs). Rather than track Pi's rules, such inputs are refused.
+const rewrittenSpaces = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/;
 
-function piResolveToCwd(input: string, cwd: string): string {
-  let normalized = input.replace(unicodeSpaces, " ");
-  if (normalized.startsWith("@")) normalized = normalized.slice(1);
-  if (normalized === "~") normalized = homedir();
-  else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
-  else if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
-  return isAbsolute(normalized) ? resolve(normalized) : resolve(cwd, normalized);
-}
+export type ToolTarget =
+  /** `path` has symlinks resolved; `requested` is the path as given, made absolute. */
+  { path: string; requested: string } | { error: string };
 
-// read falls back to macOS spellings of a name when the typed one is missing.
-function piReadVariants(path: string): string[] {
-  const nfd = path.normalize("NFD");
-  return [
-    path.replace(/ (AM|PM)\./gi, "\u202F$1."),
-    nfd,
-    path.replace(/'/g, "\u2019"),
-    nfd.replace(/'/g, "\u2019"),
-  ];
+/** Resolve symlinks, or undefined when the target cannot be known (a dangling or looping link). */
+function realTarget(absolutePath: string): string | undefined {
+  try {
+    return realpathSync.native(absolutePath);
+  } catch {
+    // Missing tail: resolve the nearest entry that exists, without following it.
+  }
+  const tail: string[] = [];
+  let probe = absolutePath;
+  for (;;) {
+    let exists = true;
+    try {
+      lstatSync(probe);
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      try {
+        return resolve(realpathSync.native(probe), ...tail);
+      } catch {
+        // It exists but does not resolve: a link to nothing, or a loop.
+        return undefined;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return undefined;
+    tail.unshift(basename(probe));
+    probe = parent;
+  }
 }
 
 /**
- * The file a Pi `read`, `write` or `edit` call opens for `input`, with
- * symlinks resolved like `canonicalizePath`. Pi strips a leading `@`,
- * normalizes Unicode spaces and accepts `file://` URLs; `read` also tries
- * other spellings of a missing name. Checking the raw input instead could
- * approve one file and let the tool open another.
+ * The file a Pi `read`, `write` or `edit` call will open, or why it cannot be
+ * told for sure. The checks must judge that file, so any input Pi would
+ * rewrite, a read of a missing path (Pi then tries other spellings of the
+ * name) and a path through a link whose target does not exist are refused.
  */
-export function resolveToolPath(input: string, cwd: string, tool: "read" | "write" | "edit") {
-  const resolved = piResolveToCwd(input, cwd);
-  let target = resolved;
-  if (tool === "read" && !existsSync(resolved)) {
-    target =
-      piReadVariants(resolved).find((path) => path !== resolved && existsSync(path)) ?? resolved;
+export function resolveToolTarget(
+  input: string,
+  cwd: string,
+  tool: "read" | "write" | "edit",
+): ToolTarget {
+  if (input.startsWith("@") || input.startsWith("file:") || rewrittenSpaces.test(input)) {
+    return {
+      error:
+        `Sandbox: refused ${JSON.stringify(input)}: Pi rewrites paths with a leading "@", ` +
+        `special spaces or a file: URL before opening them. Pass the plain path.`,
+    };
   }
-  return canonicalizePath(target, cwd);
+  const requested = expandPath(input, cwd);
+  if (tool === "read" && !existsSync(requested)) {
+    return { error: `Sandbox: "${requested}" does not exist.` };
+  }
+  const path = realTarget(requested);
+  if (path === undefined) {
+    return {
+      error:
+        `Sandbox: refused "${requested}": it goes through a symbolic link whose target ` +
+        `does not exist or loops, so the file it would open cannot be checked.`,
+    };
+  }
+  return { path, requested };
 }
 
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {
@@ -161,11 +191,34 @@ export function matchesPattern(
     const absolutePattern = pattern.includes("*")
       ? expandPath(pattern, baseCwd)
       : canonicalizePath(pattern, baseCwd);
-    if (pattern.includes("*")) {
-      const escaped = absolutePattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-      return new RegExp(`^${escaped}$`).test(absolutePath);
-    }
-    const separator = absolutePattern.endsWith("/") ? "" : "/";
-    return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
+    return patternMatches(absolutePath, absolutePattern, pattern.includes("*"));
   });
+}
+
+/**
+ * Like `matchesPattern`, but on the path as written: its symlinks are not
+ * followed. Each pattern is tried both as written and resolved.
+ */
+export function matchesPatternLexically(
+  filePath: string,
+  patterns: string[],
+  baseCwd: string = process.cwd(),
+): boolean {
+  const absolutePath = expandPath(filePath, baseCwd);
+  return patterns.some((pattern) => {
+    const glob = pattern.includes("*");
+    return [
+      expandPath(pattern, baseCwd),
+      ...(glob ? [] : [canonicalizePath(pattern, baseCwd)]),
+    ].some((absolutePattern) => patternMatches(absolutePath, absolutePattern, glob));
+  });
+}
+
+function patternMatches(absolutePath: string, absolutePattern: string, glob: boolean) {
+  if (glob) {
+    const escaped = absolutePattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`).test(absolutePath);
+  }
+  const separator = absolutePattern.endsWith("/") ? "" : "/";
+  return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
 }

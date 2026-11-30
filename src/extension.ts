@@ -37,7 +37,7 @@ import {
   domainIsAllowed,
   extractDomainsFromCommand,
   matchesPattern,
-  resolveToolPath,
+  resolveToolTarget,
   resolveWritePermission,
 } from "./policy.ts";
 import {
@@ -580,10 +580,18 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     if (isToolCallEventType("read", event)) {
-      const path = resolveToolPath(event.input.path, ctx.cwd, "read");
+      const target = resolveToolTarget(event.input.path, ctx.cwd, "read");
+      if ("error" in target) return { block: true, reason: target.error };
+      const { path, requested } = target;
       if (!matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) {
         const { offset, limit } = event.input;
-        const verdict = await accessReview.review(ctx, { tool: "read", path, offset, limit });
+        const verdict = await accessReview.review(ctx, {
+          tool: "read",
+          path,
+          requested,
+          offset,
+          limit,
+        });
         if (verdict.decision === "allow") return;
         if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
         const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
@@ -597,16 +605,19 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-      const path = resolveToolPath(
+      const target = resolveToolTarget(
         (event.input as { path: string }).path,
         ctx.cwd,
         isToolCallEventType("write", event) ? "write" : "edit",
       );
+      if ("error" in target) return { block: true, reason: target.error };
+      const { path, requested } = target;
       const call: AccessCall = isToolCallEventType("write", event)
-        ? { tool: "write", path, content: event.input.content }
+        ? { tool: "write", path, requested, content: event.input.content }
         : {
             tool: "edit",
             path,
+            requested,
             edits: (event.input as { edits: { oldText: string; newText: string }[] }).edits,
           };
       const allowWrite = effectiveWritePaths(ctx.cwd);

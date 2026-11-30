@@ -13,7 +13,6 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 
 import {
   type ExtensionAPI,
@@ -44,7 +43,7 @@ import {
   resolveHostReviewConfig,
   type Reviewer,
 } from "../src/host-review.ts";
-import { resolveToolPath } from "../src/policy.ts";
+import { resolveToolTarget } from "../src/policy.ts";
 
 const auto: AccessReviewConfig = {
   mode: "auto",
@@ -284,28 +283,85 @@ test("Pi's credential files in a custom agent directory are secret", (t) => {
   assert.equal(isSecretPath(join(agentDir, "settings.json"), root), false);
 });
 
-test("permission checks resolve a tool path the way Pi's tools do", (t) => {
+test("tool paths Pi would rewrite, or whose target is unknown, are refused", (t) => {
   const root = tempRoot(t, "pi-access-review-paths-");
-  mkdirSync(join(root, "work"));
   const cwd = join(root, "work");
+  mkdirSync(cwd);
   const outside = join(root, "outside.txt");
   writeFileSync(outside, "secret");
-  // A leading @ is stripped, Unicode spaces become spaces, file:// URLs work.
+  const refused = (input: string, tool: "read" | "write" | "edit") =>
+    "error" in resolveToolTarget(input, cwd, tool);
   for (const tool of ["read", "write", "edit"] as const) {
-    assert.equal(resolveToolPath(`@${outside}`, cwd, tool), outside, tool);
-    assert.equal(resolveToolPath(pathToFileURL(outside).href, cwd, tool), outside, tool);
+    assert.ok(refused(`@${outside}`, tool), `@ ${tool}`);
+    assert.ok(refused("@../outside.txt", tool), `@.. ${tool}`);
+    assert.ok(refused(`file://${outside}`, tool), `file: ${tool}`);
+    assert.ok(refused(join(root, "a\u00A0b.txt"), tool), `nbsp ${tool}`);
+    assert.ok(refused(join(root, "Shot 9.41.00\u202FAM.png"), tool), `nnbsp ${tool}`);
   }
-  writeFileSync(join(root, "a b.txt"), "");
-  assert.equal(resolveToolPath(join(root, "a\u00A0b.txt"), cwd, "write"), join(root, "a b.txt"));
-  assert.equal(resolveToolPath("@../outside.txt", cwd, "read"), outside);
-  // read also opens another spelling of a missing name, like a macOS screenshot.
-  const screenshot = join(root, "Shot 9.41.00\u202FAM.png");
-  writeFileSync(screenshot, "");
-  assert.equal(resolveToolPath(join(root, "Shot 9.41.00 AM.png"), cwd, "read"), screenshot);
-  assert.equal(
-    resolveToolPath(join(root, "Shot 9.41.00 AM.png"), cwd, "write"),
-    join(root, "Shot 9.41.00 AM.png"),
-  );
+  // A read of a missing name: Pi would try other spellings of it.
+  writeFileSync(join(root, "Shot 9.41.00\u202FAM.png"), "");
+  assert.ok(refused(join(root, "Shot 9.41.00 AM.png"), "read"));
+  // Plain paths resolve to the file opened, keeping the path as given.
+  assert.deepEqual(resolveToolTarget("../outside.txt", cwd, "read"), {
+    path: outside,
+    requested: outside,
+  });
+  assert.deepEqual(resolveToolTarget("new/file.txt", cwd, "write"), {
+    path: join(cwd, "new", "file.txt"),
+    requested: join(cwd, "new", "file.txt"),
+  });
+  symlinkSync(outside, join(cwd, "link.txt"));
+  assert.deepEqual(resolveToolTarget("link.txt", cwd, "edit"), {
+    path: outside,
+    requested: join(cwd, "link.txt"),
+  });
+});
+
+test("a link whose target does not exist yet is refused for writes", (t) => {
+  const root = tempRoot(t, "pi-access-review-dangling-");
+  const cwd = join(root, "work");
+  mkdirSync(cwd);
+  mkdirSync(join(root, "elsewhere"));
+  // Pi's write follows the link and creates the file at its target.
+  symlinkSync(join(root, "elsewhere", "planted.sh"), join(cwd, "notes.md"));
+  symlinkSync(join(root, "missing-dir"), join(cwd, "dir"));
+  symlinkSync(join(cwd, "loop"), join(cwd, "loop"));
+  for (const input of ["notes.md", "dir/file.txt", "loop", "loop/x"]) {
+    for (const tool of ["write", "edit"] as const) {
+      const target = resolveToolTarget(input, cwd, tool);
+      assert.ok("error" in target, `${tool} ${input}`);
+      assert.match((target as { error: string }).error, /symbolic link/);
+    }
+  }
+});
+
+test("startup and secret files behind links go to the operator by either name", (t) => {
+  const root = tempRoot(t, "pi-access-review-dotfiles-");
+  const home = join(root, "home");
+  mkdirSync(join(root, "dotfiles", "zsh"), { recursive: true });
+  mkdirSync(home);
+  const real = join(root, "dotfiles", "zsh", "main.zsh");
+  writeFileSync(real, "");
+  symlinkSync(real, join(home, ".zshrc"));
+  writeFileSync(join(root, "dotfiles", "notes.md"), "");
+  symlinkSync(join(root, "dotfiles", "notes.md"), join(home, ".env"));
+  const target = (input: string, tool: "read" | "write") => {
+    const resolved = resolveToolTarget(input, home, tool);
+    assert.ok(!("error" in resolved));
+    return {
+      tool,
+      path: resolved.path,
+      requested_path: resolved.requested,
+      cwd: home,
+      sandbox_permissions: "require_escalated" as const,
+      outside: tool === "read" ? ("allowRead" as const) : ("allowWrite" as const),
+    };
+  };
+  const agentDir = join(root, "agent");
+  assert.equal(fileAlwaysAskReason(target(".zshrc", "write"), agentDir), "shell startup file");
+  assert.equal(fileAlwaysAskReason(target(".env", "read"), agentDir), "secret or credential file");
+  // The real file by its own name is ordinary.
+  assert.equal(fileAlwaysAskReason(target(real, "write"), agentDir), undefined);
 });
 
 test("writes into a symlinked agent directory still go to the operator", (t) => {
@@ -558,23 +614,22 @@ test(
       return JSON.stringify(verdict);
     });
     const outside = join(f.root, "outside", "file.txt");
+    writeFileSync(outside, "hi");
 
     // Allowed paths are not reviewed.
+    writeFileSync(join(f.root, "work", "a"), "");
     assert.equal(await f.call("read", { path: join(f.root, "work", "a") }), undefined);
     assert.equal(reviews, 0);
 
-    // "@../outside/..." opens the outside file, so it is judged as that file,
-    // not as a path under the allowed work directory.
-    verdict = { outcome: "deny", rationale: "Outside the task." };
-    const sneaky = await f.call("read", { path: "@../outside/file.txt" });
-    assert.equal(sneaky.block, true);
-    assert.match(
-      sneaky.reason,
-      new RegExp(`read access to "${join(f.root, "outside", "file.txt")}"`),
-    );
-    assert.equal(reviews, 1);
-    reviews = 0;
-    verdict = { outcome: "allow" };
+    // "@../outside/..." would open the outside file while looking like a path
+    // under the allowed work directory: refused before any rule or review.
+    for (const toolName of ["read", "write"]) {
+      const sneaky = await f.call(toolName, { path: "@../outside/file.txt", content: "x" });
+      assert.equal(sneaky.block, true, toolName);
+      assert.match(sneaky.reason, /Pi rewrites paths/, toolName);
+    }
+    assert.equal(reviews, 0);
+    assert.equal(f.prompts(), 0);
 
     // An allow lets each call through once, without a prompt or a grant.
     assert.equal(await f.call("read", { path: outside }), undefined);
@@ -661,6 +716,7 @@ test("each kind of prompt can be left to the operator", { skip: !sandboxed }, as
     { read: false, domain: false },
   );
   const outside = join(f.root, "outside", "file.txt");
+  writeFileSync(outside, "hi");
   // write is still reviewed.
   assert.equal(await f.call("write", { path: outside, content: "x" }), undefined);
   assert.equal(reviews, 1);

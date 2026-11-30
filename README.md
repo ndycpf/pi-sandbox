@@ -146,10 +146,16 @@ other spellings `read` tries), and the check is made at the point the file is
 used: the file is opened first, the check judges the file actually opened
 (symlinks followed), and the tool then reads or writes through that same open
 file. Replacing a symlink while a prompt or a review is pending therefore
-cannot redirect an approval to another file. A write opens its approved path
-without following links and is refused if a directory on that path was
-replaced by a link meanwhile; a write or edit through a symbolic link whose
-target does not exist or loops is refused. A `read` of a missing file outside
+cannot redirect an approval to another file. A write identifies the existing
+directory it is about before the decision, and afterwards creates any missing
+directories and the file only inside that same directory, without following
+links (on Linux through the directory's descriptor; on macOS by re-checking
+the path after each step, which leaves a very short window). If the directory
+was replaced meanwhile, the write is refused and nothing is created. Write and
+edit only change regular files (a named pipe or device is refused rather than
+waited on), and a write or edit through a symbolic link whose target does not
+exist or loops is refused. Ranged reads stream from the checked file as Pi's
+own read does. A `read` of a missing file outside
 the read rules is checked like any other, so the error that it does not exist
 comes only after the read is allowed. The OS-level sandbox cannot cover these
 tools because they run directly in the Node.js process rather than in a

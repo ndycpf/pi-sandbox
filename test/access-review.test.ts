@@ -1,9 +1,11 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -32,6 +34,7 @@ import {
 } from "../src/access-review.ts";
 import { mergeConfigLayers, DEFAULT_CONFIG } from "../src/config.ts";
 import { createSandboxExtension } from "../src/extension.ts";
+import { readOperations as createReadOperations } from "../src/file-tools.ts";
 import { reviewInstructions } from "../src/host-review-prompt.ts";
 import { isSecretPath, secretDenyPaths } from "../src/host-review-tools.ts";
 import {
@@ -790,19 +793,39 @@ test(
     assert.equal(readFileSync(join(dir, "ok.txt"), "utf-8"), "edited file");
     assert.equal(readFileSync(join(dir, "secret.txt"), "utf-8"), "SECRET");
 
-    // write: a directory on the approved path replaced by a link is refused.
+    // write: a directory on the approved path replaced by a link is refused,
+    // and nothing is created where the link points, not even a directory.
     mkdirSync(join(dir, "d"));
     mkdirSync(join(f.root, "elsewhere"));
     swap = () => {
       renameSync(join(dir, "d"), join(dir, "d-moved"));
       symlinkSync(join(f.root, "elsewhere"), join(dir, "d"));
     };
-    const refused = await f.call("write", { path: join(dir, "d", "new.txt"), content: "payload" });
-    assert.equal(refused?.block, true);
-    assert.match(refused!.reason, /changed while it was being opened/);
-    const planted = join(f.root, "elsewhere", "new.txt");
-    assert.ok(!existsSync(planted) || readFileSync(planted, "utf-8") === "");
-    assert.equal(reviews, 3);
+    for (const target of ["new.txt", "sub/deeper/new.txt"]) {
+      if (existsSync(join(dir, "d-moved"))) {
+        rmSync(join(dir, "d"));
+        renameSync(join(dir, "d-moved"), join(dir, "d"));
+      }
+      const refused = await f.call("write", { path: join(dir, "d", target), content: "payload" });
+      assert.equal(refused?.block, true, target);
+      assert.match(refused!.reason, /changed while it was being opened/, target);
+      assert.deepEqual(readdirSync(join(f.root, "elsewhere")), [], target);
+      assert.deepEqual(readdirSync(join(dir, "d-moved")), [], target);
+    }
+    assert.equal(reviews, 4);
+
+    // Ranged reads stream from the checked descriptor too.
+    writeFileSync(
+      join(dir, "big.log"),
+      Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n"),
+    );
+    repoint(join(dir, "big.log"));
+    swap = () => repoint(join(dir, "secret.txt"));
+    const ranged = JSON.stringify(
+      (await f.run("read", { path: link, offset: 4001, limit: 2 })).content,
+    );
+    assert.match(ranged, /line 4000\\nline 4001/);
+    assert.doesNotMatch(ranged, /SECRET/);
   },
 );
 
@@ -836,4 +859,27 @@ test("startup locations follow XDG_CONFIG_HOME", (t) => {
     ask(join(home, ".config", "autostart", "x.desktop"), { XDG_CONFIG_HOME: "rel" }),
     "login item or service",
   );
+});
+
+test(
+  "a named pipe is refused for write and edit instead of blocking Pi",
+  { skip: !sandboxed, timeout: 10_000 },
+  async (t) => {
+    const f = await extensionFixture(t, async () => JSON.stringify({ outcome: "allow" }));
+    const pipe = join(f.root, "work", "pipe");
+    execFileSync("mkfifo", [pipe]);
+    for (const [toolName, input] of [
+      ["write", { path: pipe, content: "x" }],
+      ["edit", { path: pipe, edits: [{ oldText: "a", newText: "b" }] }],
+    ] as const) {
+      const result = await f.call(toolName, input);
+      assert.equal(result?.block, true, toolName);
+      assert.match(result!.reason, /not a regular file/, toolName);
+    }
+  },
+);
+
+test("the read tool keeps Pi's ranged streaming", () => {
+  const ops = createReadOperations({} as ExtensionContext, async () => {}, {}, undefined as never);
+  assert.equal(typeof ops.createReadStream, "function");
 });

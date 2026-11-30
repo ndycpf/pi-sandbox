@@ -18,6 +18,7 @@ import {
   ReviewToolRunner,
   reviewTools,
 } from "./host-review-tools.ts";
+import { canonicalizePath, matchesPattern } from "./policy.ts";
 
 export type HostReviewConfig = {
   /** "human" prompts for every call; "auto" asks an LLM reviewer first. */
@@ -279,8 +280,9 @@ export function fileAlwaysAskReason(action: FileAction, agentDir = getAgentDir()
   if (isSecretPath(action.path, action.cwd) || credentials.test(action.path))
     return "secret or credential file";
   if (action.tool === "read") return undefined;
-  const dir = agentDir.replace(/\/+$/, "");
-  if (action.path === dir || action.path.startsWith(dir + "/"))
+  // `action.path` has its symlinks resolved, so the agent directory must too:
+  // ~/.pi/agent may be a link to a directory elsewhere.
+  if (matchesPattern(action.path, [canonicalizePath(agentDir, action.cwd)], action.cwd))
     return "Pi or sandbox configuration";
   return persistentWrites.find(([pattern]) => pattern.test(action.path))?.[1];
 }

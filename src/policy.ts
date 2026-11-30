@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function decideWritePolicy(
   path: string,
@@ -85,6 +86,48 @@ function expandPath(filePath: string, baseCwd: string = process.cwd()): string {
   // process cwd — these can differ when pi is embedded in a host process
   // (e.g. the pi-web UI) whose cwd is not the project directory.
   return resolve(baseCwd, filePath.replace(/^~(?=$|\/)/, homedir()));
+}
+
+// Pi's path normalization for its read, write and edit tools (Pi 1.5.2,
+// core/tools/path-utils.ts and utils/paths.ts), reproduced because the package
+// does not export it: the permission check must judge the file the tool opens.
+const unicodeSpaces = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+function piResolveToCwd(input: string, cwd: string): string {
+  let normalized = input.replace(unicodeSpaces, " ");
+  if (normalized.startsWith("@")) normalized = normalized.slice(1);
+  if (normalized === "~") normalized = homedir();
+  else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
+  else if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
+  return isAbsolute(normalized) ? resolve(normalized) : resolve(cwd, normalized);
+}
+
+// read falls back to macOS spellings of a name when the typed one is missing.
+function piReadVariants(path: string): string[] {
+  const nfd = path.normalize("NFD");
+  return [
+    path.replace(/ (AM|PM)\./gi, "\u202F$1."),
+    nfd,
+    path.replace(/'/g, "\u2019"),
+    nfd.replace(/'/g, "\u2019"),
+  ];
+}
+
+/**
+ * The file a Pi `read`, `write` or `edit` call opens for `input`, with
+ * symlinks resolved like `canonicalizePath`. Pi strips a leading `@`,
+ * normalizes Unicode spaces and accepts `file://` URLs; `read` also tries
+ * other spellings of a missing name. Checking the raw input instead could
+ * approve one file and let the tool open another.
+ */
+export function resolveToolPath(input: string, cwd: string, tool: "read" | "write" | "edit") {
+  const resolved = piResolveToCwd(input, cwd);
+  let target = resolved;
+  if (tool === "read" && !existsSync(resolved)) {
+    target =
+      piReadVariants(resolved).find((path) => path !== resolved && existsSync(path)) ?? resolved;
+  }
+  return canonicalizePath(target, cwd);
 }
 
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {

@@ -1,10 +1,19 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import {
   type ExtensionAPI,
@@ -35,6 +44,7 @@ import {
   resolveHostReviewConfig,
   type Reviewer,
 } from "../src/host-review.ts";
+import { resolveToolPath } from "../src/policy.ts";
 
 const auto: AccessReviewConfig = {
   mode: "auto",
@@ -274,6 +284,58 @@ test("Pi's credential files in a custom agent directory are secret", (t) => {
   assert.equal(isSecretPath(join(agentDir, "settings.json"), root), false);
 });
 
+test("permission checks resolve a tool path the way Pi's tools do", (t) => {
+  const root = tempRoot(t, "pi-access-review-paths-");
+  mkdirSync(join(root, "work"));
+  const cwd = join(root, "work");
+  const outside = join(root, "outside.txt");
+  writeFileSync(outside, "secret");
+  // A leading @ is stripped, Unicode spaces become spaces, file:// URLs work.
+  for (const tool of ["read", "write", "edit"] as const) {
+    assert.equal(resolveToolPath(`@${outside}`, cwd, tool), outside, tool);
+    assert.equal(resolveToolPath(pathToFileURL(outside).href, cwd, tool), outside, tool);
+  }
+  writeFileSync(join(root, "a b.txt"), "");
+  assert.equal(resolveToolPath(join(root, "a\u00A0b.txt"), cwd, "write"), join(root, "a b.txt"));
+  assert.equal(resolveToolPath("@../outside.txt", cwd, "read"), outside);
+  // read also opens another spelling of a missing name, like a macOS screenshot.
+  const screenshot = join(root, "Shot 9.41.00\u202FAM.png");
+  writeFileSync(screenshot, "");
+  assert.equal(resolveToolPath(join(root, "Shot 9.41.00 AM.png"), cwd, "read"), screenshot);
+  assert.equal(
+    resolveToolPath(join(root, "Shot 9.41.00 AM.png"), cwd, "write"),
+    join(root, "Shot 9.41.00 AM.png"),
+  );
+});
+
+test("writes into a symlinked agent directory still go to the operator", (t) => {
+  const root = tempRoot(t, "pi-access-review-link-");
+  const real = join(root, "dotfiles", "pi-agent");
+  mkdirSync(real, { recursive: true });
+  mkdirSync(join(root, "home"));
+  const link = join(root, "home", "agent");
+  symlinkSync(real, link);
+  for (const name of ["sandbox.json", "extensions/evil.ts"]) {
+    const write: FileAction = {
+      tool: "write",
+      path: join(real, name),
+      cwd: root,
+      sandbox_permissions: "require_escalated",
+      outside: "allowWrite",
+    };
+    assert.equal(fileAlwaysAskReason(write, link), "Pi or sandbox configuration", name);
+    assert.equal(fileAlwaysAskReason(write, link + "/"), "Pi or sandbox configuration", name);
+  }
+  const elsewhere: FileAction = {
+    tool: "write",
+    path: join(root, "dotfiles", "notes.md"),
+    cwd: root,
+    sandbox_permissions: "require_escalated",
+    outside: "allowWrite",
+  };
+  assert.equal(fileAlwaysAskReason(elsewhere, link), undefined);
+});
+
 test("access review allows, denies, asks, logs, and pauses after repeated denials", async (t) => {
   const root = tempRoot(t, "pi-access-review-");
   const logFile = join(root, "review.log");
@@ -500,6 +562,19 @@ test(
     // Allowed paths are not reviewed.
     assert.equal(await f.call("read", { path: join(f.root, "work", "a") }), undefined);
     assert.equal(reviews, 0);
+
+    // "@../outside/..." opens the outside file, so it is judged as that file,
+    // not as a path under the allowed work directory.
+    verdict = { outcome: "deny", rationale: "Outside the task." };
+    const sneaky = await f.call("read", { path: "@../outside/file.txt" });
+    assert.equal(sneaky.block, true);
+    assert.match(
+      sneaky.reason,
+      new RegExp(`read access to "${join(f.root, "outside", "file.txt")}"`),
+    );
+    assert.equal(reviews, 1);
+    reviews = 0;
+    verdict = { outcome: "allow" };
 
     // An allow lets each call through once, without a prompt or a grant.
     assert.equal(await f.call("read", { path: outside }), undefined);

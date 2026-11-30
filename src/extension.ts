@@ -37,6 +37,7 @@ import {
   domainIsAllowed,
   extractDomainsFromCommand,
   matchesPattern,
+  resolveToolPath,
   resolveWritePermission,
 } from "./policy.ts";
 import {
@@ -579,7 +580,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     if (isToolCallEventType("read", event)) {
-      const path = canonicalizePath(event.input.path, ctx.cwd);
+      const path = resolveToolPath(event.input.path, ctx.cwd, "read");
       if (!matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) {
         const { offset, limit } = event.input;
         const verdict = await accessReview.review(ctx, { tool: "read", path, offset, limit });
@@ -596,7 +597,11 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-      const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
+      const path = resolveToolPath(
+        (event.input as { path: string }).path,
+        ctx.cwd,
+        isToolCallEventType("write", event) ? "write" : "edit",
+      );
       const call: AccessCall = isToolCallEventType("write", event)
         ? { tool: "write", path, content: event.input.content }
         : {

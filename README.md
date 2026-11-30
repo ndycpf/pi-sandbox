@@ -140,7 +140,10 @@ entered with `!` are sandboxed by default; set `sandboxUserShell` to `false` to
 leave those commands unsandboxed.
 
 **Read, write, and edit tool calls** are intercepted before execution and
-checked against the same filesystem policy. The OS-level sandbox cannot cover
+checked against the same filesystem policy. The path checked is the file the
+tool will open, resolved the way Pi does it (a leading `@` stripped, Unicode
+spaces normalized, `file://` URLs, and for `read` the macOS spellings it falls
+back to), with symlinks followed. The OS-level sandbox cannot cover
 these tools because they run directly in the Node.js process rather than in a
 subprocess.
 

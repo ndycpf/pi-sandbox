@@ -139,18 +139,20 @@ make in the permission prompt.
 entered with `!` are sandboxed by default; set `sandboxUserShell` to `false` to
 leave those commands unsandboxed.
 
-**Read, write, and edit tool calls** are intercepted before execution and
-checked against the same filesystem policy. The path checked is the file the
-tool will open, with symlinks followed. Calls where that cannot be told for
-sure are refused before any rule or prompt: a path Pi would rewrite (a leading
-`@`, a non-breaking or other special space, a `file://` URL), and a write or
-edit through a symbolic link whose target does not exist or loops. A `read` of
-a path that does not exist is refused too (Pi would otherwise try other
-spellings of the name, such as a macOS screenshot's), but only after the read
-is allowed, so a refusal never tells the agent whether a file exists outside
-its read rules. Use the plain path, or `bash` for files whose real names
-contain such spaces. The OS-level sandbox cannot cover
-these tools because they run directly in the Node.js process rather than in a
+**Read, write, and edit tools** are replaced by the same tools from Pi with
+their file operations routed through the sandbox's filesystem policy. Pi
+resolves the path as usual (a leading `@`, special spaces, a `file://` URL, the
+other spellings `read` tries), and the check is made at the point the file is
+used: the file is opened first, the check judges the file actually opened
+(symlinks followed), and the tool then reads or writes through that same open
+file. Replacing a symlink while a prompt or a review is pending therefore
+cannot redirect an approval to another file. A write opens its approved path
+without following links and is refused if a directory on that path was
+replaced by a link meanwhile; a write or edit through a symbolic link whose
+target does not exist or loops is refused. A `read` of a missing file outside
+the read rules is checked like any other, so the error that it does not exist
+comes only after the read is allowed. The OS-level sandbox cannot cover these
+tools because they run directly in the Node.js process rather than in a
 subprocess.
 
 When a block is triggered, a permission prompt with four options temporarily
@@ -457,7 +459,8 @@ Some accesses always come to you whatever the reviewer would say. File paths
 are checked both as given and as the file they link to, so `~/.zshrc` linked
 to `dotfiles/zsh/main.zsh` still counts as a startup file, and so does
 `dotfiles/zsh/main.zsh` itself (the startup files and login-item directories
-in your home, and in `$ZDOTDIR`, are also matched by where they link to):
+in your home, in `$ZDOTDIR` and in `$XDG_CONFIG_HOME` as well as `~/.config`,
+are also matched by where they link to):
 
 - reads and writes of secret or credential files (the same list the reviewer
   itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`, Pi's `auth.json`

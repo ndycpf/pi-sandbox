@@ -87,21 +87,8 @@ function expandPath(filePath: string, baseCwd: string = process.cwd()): string {
   return resolve(baseCwd, filePath.replace(/^~(?=$|\/)/, homedir()));
 }
 
-// Inputs Pi's read, write and edit tools rewrite before opening them (Pi
-// 1.5.2 strips a leading @, turns these spaces into ordinary ones and accepts
-// file:// URLs). Rather than track Pi's rules, such inputs are refused.
-const rewrittenSpaces = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/;
-
-export type ToolTarget =
-  /**
-   * `path` has symlinks resolved; `requested` is the path as given, made
-   * absolute. `missing`: a read of a path that does not exist, which must be
-   * refused, but only once reading it is allowed.
-   */
-  { path: string; requested: string; missing?: true } | { error: string };
-
 /** Resolve symlinks, or undefined when the target cannot be known (a dangling or looping link). */
-function realTarget(absolutePath: string): string | undefined {
+export function realTarget(absolutePath: string): string | undefined {
   try {
     return realpathSync.native(absolutePath);
   } catch {
@@ -129,42 +116,6 @@ function realTarget(absolutePath: string): string | undefined {
     tail.unshift(basename(probe));
     probe = parent;
   }
-}
-
-/**
- * The file a Pi `read`, `write` or `edit` call will open, or why it cannot be
- * told for sure. The checks must judge that file, so any input Pi would
- * rewrite and a write through a link whose target does not exist are
- * refused. A read of a missing path (Pi then tries other spellings of the
- * name) is marked `missing`, for the caller to refuse after its access check.
- */
-export function resolveToolTarget(
-  input: string,
-  cwd: string,
-  tool: "read" | "write" | "edit",
-): ToolTarget {
-  if (input.startsWith("@") || input.startsWith("file://") || rewrittenSpaces.test(input)) {
-    return {
-      error:
-        `Sandbox: refused ${JSON.stringify(input)}: Pi rewrites paths with a leading "@", ` +
-        `special spaces or a file:// URL before opening them. Pass the plain path.`,
-    };
-  }
-  const requested = expandPath(input, cwd);
-  const path = realTarget(requested);
-  if (tool === "read" && (path === undefined || !existsSync(requested))) {
-    // Refusing at once would tell the agent whether a file exists outside
-    // its read rules, so the caller decides access first.
-    return { path: path ?? requested, requested, missing: true };
-  }
-  if (path === undefined) {
-    return {
-      error:
-        `Sandbox: refused "${requested}": it goes through a symbolic link whose target ` +
-        `does not exist or loops, so the file it would open cannot be checked.`,
-    };
-  }
-  return { path, requested };
 }
 
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {

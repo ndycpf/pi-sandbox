@@ -278,22 +278,39 @@ const startupFiles = [
   ".login",
   ".cshrc",
   ".tcshrc",
-  ".config/fish",
 ];
 const zshFiles = [".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout"];
-const serviceDirs = ["Library/LaunchAgents", ".config/autostart", ".config/systemd"];
 
-function homeLocations(home: string): [string[], string][] {
-  const zdotdir = process.env.ZDOTDIR;
+/**
+ * The XDG config directory in effect: `$XDG_CONFIG_HOME` when it is an
+ * absolute path (the spec ignores relative ones), else `~/.config`.
+ */
+function configHome(home: string, env: NodeJS.ProcessEnv) {
+  const xdg = env.XDG_CONFIG_HOME;
+  return xdg && isAbsolute(xdg) ? xdg : join(home, ".config");
+}
+
+function homeLocations(home: string, env: NodeJS.ProcessEnv): [string[], string][] {
+  const zdotdir = env.ZDOTDIR;
+  // Both the configured and the default config directory: a program may not
+  // see the same environment as Pi.
+  const configs = [...new Set([configHome(home, env), join(home, ".config")])];
   return [
     [
       [
         ...startupFiles.map((name) => join(home, name)),
         ...(zdotdir ? zshFiles.map((name) => join(zdotdir, name)) : []),
+        ...configs.map((dir) => join(dir, "fish")),
       ],
       "shell startup file",
     ],
-    [serviceDirs.map((name) => join(home, name)), "login item or service"],
+    [
+      [
+        join(home, "Library/LaunchAgents"),
+        ...configs.flatMap((dir) => [join(dir, "autostart"), join(dir, "systemd")]),
+      ],
+      "login item or service",
+    ],
   ];
 }
 
@@ -318,6 +335,7 @@ export function fileAlwaysAskReason(
   action: FileAction,
   agentDir = getAgentDir(),
   home = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   // Both the file opened and the path as given count: a link can give a
   // secret or a startup file (~/.zshrc -> dotfiles/zsh/main) an ordinary name,
@@ -339,7 +357,10 @@ export function fileAlwaysAskReason(
     return "Pi or sandbox configuration";
   return (
     persistentWrites.find(([pattern]) => pattern.test(action.path) || pattern.test(written))?.[1] ??
-    homeLocations(home).find(([paths]) => matchesPattern(action.path, paths, cwd))?.[1]
+    homeLocations(home, env).find(
+      ([paths]) =>
+        matchesPattern(action.path, paths, cwd) || matchesPatternLexically(written, paths, cwd),
+    )?.[1]
   );
 }
 

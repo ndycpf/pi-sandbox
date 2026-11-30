@@ -2,6 +2,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 
 import { execFileSync } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,7 +11,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
 } from "node:fs";
 import { writeFileSync } from "node:fs";
@@ -35,7 +35,12 @@ import {
 } from "../src/access-review.ts";
 import { mergeConfigLayers, DEFAULT_CONFIG } from "../src/config.ts";
 import { createSandboxExtension } from "../src/extension.ts";
-import { Bound, createUnder, readOperations as createReadOperations } from "../src/file-tools.ts";
+import {
+  Bound,
+  createUnder,
+  identifyDirectory,
+  readOperations as createReadOperations,
+} from "../src/file-tools.ts";
 import { reviewInstructions } from "../src/host-review-prompt.ts";
 import { isSecretPath, secretDenyPaths } from "../src/host-review-tools.ts";
 import {
@@ -885,7 +890,7 @@ test("the read tool keeps Pi's ranged streaming", () => {
   assert.equal(typeof ops.createReadStream, "function");
 });
 
-for (const mode of ["proc", "cwd"] as const) {
+for (const mode of ["proc", "child"] as const) {
   test(
     `new files are made in the checked directory even if its path is swapped (${mode})`,
     { skip: mode === "proc" && !existsSync("/proc/self/fd") },
@@ -897,25 +902,27 @@ for (const mode of ["proc", "cwd"] as const) {
       mkdirSync(base);
       mkdirSync(outside);
       const home = process.cwd();
-      const checked = statSync(base);
       // Halfway through, the checked directory moves away and its path
-      // becomes a link to a directory outside the approval.
-      const fd = createUnder(base, checked, ["a", "b", "new.txt"], base, mode, {
-        afterMkdir: (name) => {
-          if (name !== "a") return;
-          renameSync(base, join(root, "moved"));
-          symlinkSync(outside, base);
-        },
-      });
-      writeFileSync(fd, "x");
+      // becomes a link to a directory outside the approval. The file is
+      // still made in the checked directory. Through /proc it is written
+      // there; the child's file is opened again by path, which now leads
+      // elsewhere, so that write is refused.
+      const swapped = () =>
+        createUnder(base, identifyDirectory(base), ["a", "b", "new.txt"], base, mode, {
+          afterMkdir: "a",
+          rename: [base, join(root, "moved")],
+          link: [outside, base],
+        });
+      if (mode === "proc") closeSync(swapped());
+      else assert.throws(swapped, /changed while it was being opened/);
       assert.deepEqual(readdirSync(outside), []);
-      assert.equal(readFileSync(join(root, "moved", "a", "b", "new.txt"), "utf8"), "x");
+      assert.ok(existsSync(join(root, "moved", "a", "b", "new.txt")));
       assert.equal(process.cwd(), home);
 
       // Swapped before the first step: nothing is made anywhere.
       const again = join(root, "again");
       mkdirSync(again);
-      const before = statSync(again);
+      const before = identifyDirectory(again);
       rmSync(again, { recursive: true });
       symlinkSync(outside, again);
       assert.throws(
@@ -923,22 +930,43 @@ for (const mode of ["proc", "cwd"] as const) {
         /changed while it was being opened/,
       );
       assert.deepEqual(readdirSync(outside), []);
-      assert.equal(process.cwd(), home);
 
       // A directory replaced by a link right after it is made is not entered.
       const third = join(root, "third");
       mkdirSync(third);
       assert.throws(
         () =>
-          createUnder(third, statSync(third), ["d", "new.txt"], third, mode, {
-            afterMkdir: (name) => {
-              rmSync(join(third, name), { recursive: true });
-              symlinkSync(outside, join(third, name));
-            },
+          createUnder(third, identifyDirectory(third), ["d", "new.txt"], third, mode, {
+            afterMkdir: "d",
+            remove: join(third, "d"),
+            link: [outside, join(third, "d")],
           }),
         /changed while it was being opened/,
       );
       assert.deepEqual(readdirSync(outside), []);
+
+      // Undisturbed: nested directories and the file are made, and existing
+      // files are opened; a pipe is refused without waiting.
+      const fourth = join(root, "fourth");
+      mkdirSync(fourth);
+      const fd = createUnder(
+        fourth,
+        identifyDirectory(fourth),
+        ["e", "f", "new.txt"],
+        fourth,
+        mode,
+      );
+      writeFileSync(fd, "x");
+      closeSync(fd);
+      assert.equal(readFileSync(join(fourth, "e", "f", "new.txt"), "utf8"), "x");
+      closeSync(
+        createUnder(fourth, identifyDirectory(fourth), ["e", "f", "new.txt"], fourth, mode),
+      );
+      execFileSync("mkfifo", [join(fourth, "pipe")]);
+      assert.throws(
+        () => createUnder(fourth, identifyDirectory(fourth), ["pipe"], fourth, mode),
+        /not a regular file/,
+      );
       assert.equal(process.cwd(), home);
     },
   );
@@ -994,4 +1022,22 @@ test("a read's descriptor is closed only after its reads in flight finish", asyn
     const rest = await chunks.next().catch((error: Error) => error);
     assert.ok(!(rest instanceof Error && /EBADF/.test(rest.message)));
   }
+});
+
+test("a zero-size file is read to its end, as Pi's own stream does", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-zero-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const read = async (file: string) => {
+    const bound = new Bound();
+    const ops = createReadOperations({} as ExtensionContext, async () => {}, {}, bound);
+    await ops.access(file);
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of ops.createReadStream!(file, {})) chunks.push(chunk);
+    await bound.close();
+    return Buffer.concat(chunks).toString();
+  };
+  const empty = join(root, "empty.txt");
+  writeFileSync(empty, "");
+  assert.equal(await read(empty), "");
+  if (existsSync("/proc/uptime")) assert.match(await read("/proc/uptime"), /^\d/);
 });

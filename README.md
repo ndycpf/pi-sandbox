@@ -151,11 +151,14 @@ directory it is about before the decision, and afterwards creates any missing
 directories and the file only inside that same directory, without following
 links. Each name is resolved against the directory just verified, never
 against a path that could be swapped: on Linux through the directory's
-descriptor, and elsewhere (Node has no descriptor-relative create there) by
-changing the process into that directory for the few synchronous steps of the
-create and back again. If the directory was replaced before the create, the
-write is refused and nothing is created; if it is moved during the create, the
-file still lands in the directory that was checked. Write and
+descriptor, and elsewhere (Node has no descriptor-relative create there) by a
+short-lived helper process that changes into that directory and creates there,
+so Pi's own working directory is never changed. Pi then opens the file the
+helper made only if it is that very file. The helper runs on Pi's own runtime;
+a Bun-built Pi needs Bun 1.2.16 or later for it, and with an older Bun a write
+that has to create a file is refused. If the directory was replaced before the
+create, the write is refused and nothing is created; if it is moved during the
+create, anything made stays in the directory that was checked. Write and
 edit only change regular files (a named pipe or device is refused rather than
 waited on), and a write or edit through a symbolic link whose target does not
 exist or loops is refused. Ranged reads stream from the checked file as Pi's

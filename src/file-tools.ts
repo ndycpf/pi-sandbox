@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   closeSync,
   constants,
@@ -9,11 +10,14 @@ import {
   openSync,
   read,
   realpathSync,
-  type Stats,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  type BigIntStats,
   statSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -96,14 +100,15 @@ async function readAll(fd: number, signal?: AbortSignal): Promise<Buffer> {
 const notRegular = (path: string) => new Refused(`Sandbox: refused "${path}": not a regular file.`);
 
 /** How new directories and the file are created under the checked directory. */
-export type CreateMode = "proc" | "cwd";
+export type CreateMode = "proc" | "child";
 
 // On Linux a directory descriptor can be used as a path prefix
 // (/proc/self/fd/N/name). Node has no other descriptor-relative create, so
-// elsewhere the process briefly changes into the checked directory: the
-// working directory, like a descriptor, stays that directory whatever later
-// happens to its path.
-const defaultMode: CreateMode = existsSync("/proc/self/fd") ? "proc" : "cwd";
+// elsewhere a short-lived child process changes into the checked directory
+// and creates there: its working directory, like a descriptor, stays that
+// directory whatever later happens to its path, and Pi's own working
+// directory is never touched.
+const defaultMode: CreateMode = existsSync("/proc/self/fd") ? "proc" : "child";
 
 /** The nearest existing directory of a resolved target, and the names below it to create. */
 function existingBase(real: string) {
@@ -120,96 +125,194 @@ function existingBase(real: string) {
   }
 }
 
-const sameFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
+/** A file's identity, exact even where inode numbers exceed 2^53. */
+export type Identity = { dev: string; ino: string };
 
-/** A position in the directory tree that names are resolved against. */
-type Cursor = {
-  /** The current directory. */
-  stat(): Stats;
-  /** `name` inside the current directory. */
-  at(name: string): string;
-  /** Move into `name`, a directory inside the current one. */
-  enter(name: string): void;
-  done(): void;
+const identity = (stats: BigIntStats): Identity => ({
+  dev: String(stats.dev),
+  ino: String(stats.ino),
+});
+
+const sameFile = (stats: BigIntStats, id: Identity) =>
+  String(stats.dev) === id.dev && String(stats.ino) === id.ino;
+
+/** Identify the directory a write is about, before the decision. */
+export function identifyDirectory(dir: string) {
+  return identity(statSync(dir, { bigint: true }));
+}
+
+/**
+ * Tests only: replace a path right after a missing directory is made, as a
+ * racing process could.
+ */
+export type CreateSwap = {
+  afterMkdir: string;
+  rename?: [from: string, to: string];
+  remove?: string;
+  link: [target: string, path: string];
 };
 
-function procCursor(dir: string): Cursor {
+/**
+ * The create, as a standalone program for the child process. Prints the
+ * identity of the regular file created or found, or why it refused.
+ */
+const childScript = String.raw`
+const fs = require("node:fs");
+const c = fs.constants;
+const out = (value) => process.stdout.write(JSON.stringify(value));
+const same = (stats, id) => String(stats.dev) === id.dev && String(stats.ino) === id.ino;
+const id = (stats) => ({ dev: String(stats.dev), ino: String(stats.ino) });
+function swap(input, name) {
+  const s = input.swap;
+  if (!s || s.afterMkdir !== name) return;
+  if (s.rename) fs.renameSync(s.rename[0], s.rename[1]);
+  if (s.remove) fs.rmSync(s.remove, { recursive: true });
+  fs.symlinkSync(s.link[0], s.link[1]);
+}
+function main() {
+  const input = JSON.parse(fs.readFileSync(0, "utf8"));
+  process.chdir(input.dir);
+  if (!same(fs.statSync(".", { bigint: true }), input.checked)) return out({ refused: "changed" });
+  for (const name of input.names.slice(0, -1)) {
+    try {
+      fs.mkdirSync(name);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    swap(input, name);
+    const named = fs.lstatSync(name, { bigint: true });
+    if (!named.isDirectory()) return out({ refused: "changed" });
+    process.chdir(name);
+    if (!same(fs.statSync(".", { bigint: true }), id(named))) return out({ refused: "changed" });
+  }
+  let fd;
+  try {
+    fd = fs.openSync(input.names.at(-1), c.O_WRONLY | c.O_CREAT | c.O_NOFOLLOW | c.O_NONBLOCK);
+  } catch (error) {
+    if (["ENXIO", "ELOOP", "EISDIR"].includes(error.code)) return out({ refused: "notRegular" });
+    throw error;
+  }
+  const stats = fs.fstatSync(fd, { bigint: true });
+  fs.closeSync(fd);
+  if (!stats.isFile()) return out({ refused: "notRegular" });
+  out(id(stats));
+}
+try {
+  main();
+} catch (error) {
+  out({ error: String(error && error.message), code: error && error.code });
+}
+`;
+
+/**
+ * The runtime Pi runs on, to run `childScript`. A Bun-compiled Pi runs as
+ * plain Bun only with BUN_BE_BUN (Bun 1.2.16 and later); without it the
+ * binary would start Pi again, so an older Bun gets no child at all.
+ */
+function childRuntime(path: string) {
+  const { NODE_OPTIONS: _, ...env } = process.env;
+  const bun = process.versions.bun;
+  if (bun !== undefined) {
+    const [major = 0, minor = 0, patch = 0] = bun.split(".").map(Number);
+    if (major < 1 || (major === 1 && (minor < 2 || (minor === 2 && patch < 16))))
+      throw new Refused(
+        `Sandbox: refused "${path}": creating a new file here needs Bun 1.2.16 or later.`,
+      );
+    return { command: process.execPath, env: { ...env, BUN_BE_BUN: "1" } };
+  }
+  return { command: process.execPath, env };
+}
+
+function createInChild(
+  dir: string,
+  checked: Identity,
+  names: string[],
+  path: string,
+  swap?: CreateSwap,
+) {
+  const runtime = childRuntime(path);
+  let output: string;
+  try {
+    output = execFileSync(runtime.command, ["-e", childScript], {
+      input: JSON.stringify({ dir, checked, names, swap }),
+      env: runtime.env,
+      encoding: "utf8",
+      timeout: 30_000,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    throw new Refused(
+      `Sandbox: refused "${path}": the helper that creates it failed: ${(error as Error).message}`,
+    );
+  }
+  let result: Partial<Identity> & { refused?: string; error?: string; code?: string };
+  try {
+    result = JSON.parse(output);
+  } catch {
+    throw new Refused(`Sandbox: refused "${path}": the helper that creates it gave no answer.`);
+  }
+  if (result.refused === "notRegular") throw notRegular(path);
+  if (result.refused) throw changed(path);
+  if (result.error !== undefined)
+    throw Object.assign(new Error(result.error), result.code ? { code: result.code } : {});
+  const created = { dev: String(result.dev), ino: String(result.ino) };
+  // Open what the child made, without creating anything, and only if it is
+  // that very file: a swapped path cannot lead anywhere else.
+  let fd: number;
+  try {
+    fd = openSync(
+      join(dir, ...names),
+      constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch {
+    throw changed(path);
+  }
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    if (!stats.isFile() || !sameFile(stats, created)) throw changed(path);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function createThroughProc(
+  dir: string,
+  checked: Identity,
+  names: string[],
+  path: string,
+  swap?: CreateSwap,
+) {
   let dirFd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
-  return {
-    stat: () => fstatSync(dirFd),
-    at: (name) => `/proc/self/fd/${dirFd}/${name}`,
-    enter(name) {
+  const at = (name: string) => `/proc/self/fd/${dirFd}/${name}`;
+  try {
+    if (!sameFile(fstatSync(dirFd, { bigint: true }), checked)) throw changed(path);
+    for (const name of names.slice(0, -1)) {
+      try {
+        mkdirSync(at(name));
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+      }
+      if (swap?.afterMkdir === name) {
+        if (swap.rename) renameSync(...swap.rename);
+        if (swap.remove) rmSync(swap.remove, { recursive: true });
+        symlinkSync(...swap.link);
+      }
+      const named = lstatSync(at(name), { bigint: true });
+      if (!named.isDirectory()) throw changed(path);
       const next = openSync(
-        `/proc/self/fd/${dirFd}/${name}`,
+        at(name),
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
       );
       closeSync(dirFd);
       dirFd = next;
-    },
-    done: () => closeSync(dirFd),
-  };
-}
-
-// Every step runs synchronously, so no other JavaScript runs while the
-// working directory is changed, and it is always changed back.
-function cwdCursor(dir: string, path: string): Cursor {
-  let home: string;
-  try {
-    home = process.cwd();
-    process.chdir(dir);
-  } catch (error) {
-    if ((error as { code?: string }).code === "ERR_WORKER_UNSUPPORTED_OPERATION")
-      throw new Refused(`Sandbox: refused "${path}": cannot create it safely in a worker thread.`);
-    throw error;
-  }
-  return {
-    stat: () => statSync("."),
-    at: (name) => name,
-    enter: (name) => process.chdir(name),
-    done: () => process.chdir(home),
-  };
-}
-
-export type CreateHooks = {
-  /** Called after each missing directory is made (tests swap paths here). */
-  afterMkdir?: (name: string) => void;
-};
-
-/**
- * Create (or open) `names` under the checked directory `dir`, whose identity
- * was recorded as `checked` before the decision. Every step resolves names
- * against the directory just verified, never against a path that could have
- * been swapped since: nothing is created unless `dir` is still that
- * directory, and no link is followed below it. Returns the descriptor of the
- * final file, a regular file opened for writing.
- */
-export function createUnder(
-  dir: string,
-  checked: Stats,
-  names: string[],
-  path: string,
-  mode: CreateMode = defaultMode,
-  hooks: CreateHooks = {},
-) {
-  const cursor = mode === "proc" ? procCursor(dir) : cwdCursor(dir, path);
-  try {
-    if (!sameFile(cursor.stat(), checked)) throw changed(path);
-    for (const name of names.slice(0, -1)) {
-      try {
-        mkdirSync(cursor.at(name));
-      } catch (error) {
-        if ((error as { code?: string }).code !== "EEXIST") throw error;
-      }
-      hooks.afterMkdir?.(name);
-      const named = lstatSync(cursor.at(name));
-      if (!named.isDirectory()) throw changed(path);
-      cursor.enter(name);
-      if (!sameFile(cursor.stat(), named)) throw changed(path);
+      if (!sameFile(fstatSync(dirFd, { bigint: true }), identity(named))) throw changed(path);
     }
     let fd: number;
     try {
       fd = openSync(
-        cursor.at(names.at(-1)!),
+        at(names.at(-1)!),
         constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
     } catch (error) {
@@ -226,8 +329,29 @@ export function createUnder(
       throw error;
     }
   } finally {
-    cursor.done();
+    closeSync(dirFd);
   }
+}
+
+/**
+ * Create (or open) `names` under the checked directory `dir`, whose identity
+ * was recorded as `checked` before the decision. Every step resolves names
+ * against the directory just verified, never against a path that could have
+ * been swapped since: nothing is created unless `dir` is still that
+ * directory, and no link is followed below it. Returns the descriptor of the
+ * final file, a regular file opened for writing.
+ */
+export function createUnder(
+  dir: string,
+  checked: Identity,
+  names: string[],
+  path: string,
+  mode: CreateMode = defaultMode,
+  swap?: CreateSwap,
+) {
+  return mode === "proc"
+    ? createThroughProc(dir, checked, names, path, swap)
+    : createInChild(dir, checked, names, path, swap);
 }
 
 function replaceContents(fd: number, content: string) {
@@ -307,12 +431,14 @@ export class Bound {
 
   /**
    * Pi's ranged read, from the descriptor: a regular file up to its size,
-   * anything else until EOF, as Pi's own stream does. Each chunk is read like
+   * anything else until EOF. Each chunk is read like
    * any other use, so ending the call never closes the descriptor under a read.
    */
   async *stream(path: string, signal?: AbortSignal): AsyncIterable<Uint8Array> {
     const stats = fstatSync(this.fd(path));
-    const size = stats.isFile() ? stats.size : Infinity;
+    // Like Pi's own stream: only a regular file with a positive size is read
+    // up to that size; a size of 0 (empty, or a /proc file) reads to EOF.
+    const size = stats.isFile() && stats.size > 0 ? stats.size : Infinity;
     let position = 0;
     while (position < size) {
       if (signal?.aborted || this.signal?.aborted) throw aborted();
@@ -391,8 +517,9 @@ function writeOperations(
       if (real === undefined) throw unknownTarget(path);
       // The directory the decision is about, identified before it is made.
       const { dir, names } = existingBase(real);
-      const checked = statSync(dir);
-      if (!checked.isDirectory()) throw new Refused(`Sandbox: refused "${path}": not a directory.`);
+      if (!statSync(dir).isDirectory())
+        throw new Refused(`Sandbox: refused "${path}": not a directory.`);
+      const checked = identifyDirectory(dir);
       await authorize(ctx, { tool: "write", path: real, requested: path, content });
       bound.ensureOpen(path);
       bound.adopt(createUnder(dir, checked, names, path), path);

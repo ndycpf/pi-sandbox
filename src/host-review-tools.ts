@@ -2,6 +2,7 @@ import { existsSync, opendirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import { canonicalizePath, matchesPattern } from "./policy.ts";
@@ -70,6 +71,9 @@ const secretDirs = [
   "/sys",
   "/dev",
   "~/.pi/agent/auth.json",
+  "~/.pi/agent/oauth.json",
+  "~/.pi/agent/models.json",
+  "~/.pi/agent/mcp.json",
   "~/.ssh",
   "~/.gnupg",
   "~/.aws",
@@ -92,6 +96,16 @@ const secretNames = [
   /^\.git-credentials$/,
 ];
 
+// Pi's credential and key-bearing config files in the active agent directory,
+// which PI_CODING_AGENT_DIR can move away from the default listed above.
+const agentSecretFiles = ["auth.json", "oauth.json", "models.json", "mcp.json"];
+
+/** The fixed secret paths plus those in the active agent directory, canonical. */
+function secretPaths() {
+  const dir = getAgentDir();
+  return [...secretDirs, ...agentSecretFiles.map((name) => canonicalizePath(join(dir, name)))];
+}
+
 // Process state is mounted by the sandbox itself and cannot be denied there; it
 // is refused by path only. The sandbox sees just the reviewer's own process.
 const pathOnlyDirs = new Set(["/proc", "/sys", "/dev"]);
@@ -104,7 +118,7 @@ const maxWalkEntries = 50_000;
  * the walk stopped at its entry limit, and then nothing should be read.
  */
 export function secretDenyPaths(cwd: string, limit = maxWalkEntries) {
-  const paths = secretDirs
+  const paths = secretPaths()
     .filter((dir) => !pathOnlyDirs.has(dir))
     .map((dir) => canonicalizePath(dir, cwd));
   const pending = [cwd];
@@ -141,7 +155,8 @@ export function secretDenyPaths(cwd: string, limit = maxWalkEntries) {
 export function isSecretPath(path: string, cwd: string) {
   const real = canonicalizePath(path, cwd);
   return (
-    matchesPattern(real, secretDirs, cwd) || secretNames.some((name) => name.test(basename(real)))
+    matchesPattern(real, secretPaths(), cwd) ||
+    secretNames.some((name) => name.test(basename(real)))
   );
 }
 

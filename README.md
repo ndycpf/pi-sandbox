@@ -314,8 +314,9 @@ network proxy of its own that allows no host, whatever the session allows.
 Reads follow the session's `denyRead`/`allowRead` and `credentials.files`, so
 a denied path fails or looks empty. On top of that, the reviewer never reads
 secret files even where the sandbox could, because what it reads is sent to
-the model provider: `/proc`, `/sys`, `/dev`, `~/.pi/agent/auth.json`,
-`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh`,
+the model provider: `/proc`, `/sys`, `/dev`, Pi's `auth.json`, `oauth.json`,
+`models.json` and `mcp.json` (in `~/.pi/agent` and in the agent directory
+actually in use, which `PI_CODING_AGENT_DIR` can move), `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh`,
 `~/.config/gcloud`, keychains, `.env*`, `*.pem`/`*.key` and similar, `id_*`,
 `.netrc`, `.npmrc`, credentials files. Each path is checked after resolving
 symlinks, and the sandbox also denies the listed directories and the
@@ -446,13 +447,16 @@ It has the same read-only, offline `read` and `ls` checks.
 Some accesses always come to you whatever the reviewer would say:
 
 - reads and writes of secret or credential files (the same list the reviewer
-  itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`,
-  `~/.pi/agent/auth.json`, ...);
+  itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`, Pi's `auth.json`
+  and other key-bearing files in the active agent directory, ...);
 - writes to Pi's agent directory (`~/.pi/agent`, which holds `sandbox.json`
   and extensions) or any `.pi` directory, shell startup files, `.git`
   internals (hooks and configuration run code), and login items or services;
+- an `edit` with more than 20 replacements, since the reviewer is shown only
+  the first 20 and an allow would apply them all;
 - domains for a command that names credentials or pipes into a shell
-  (`curl ... | sh`).
+  (`curl ... | sh`). This is checked on the whole command, not on the copy cut
+  to 8 KiB for the reviewer.
 
 Auto-review runs only where the prompt could be shown instead (a session with
 a UI). The status bar shows `access: auto-review <kinds> (<model>)`, each

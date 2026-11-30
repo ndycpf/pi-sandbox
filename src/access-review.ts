@@ -9,8 +9,10 @@ import {
   appendReviewLog,
   type FileAction,
   type HostReviewConfig,
+  forcedAskReason,
   modelReviewer,
   type NetworkAction,
+  networkAlwaysAskReason,
   resolveHostReviewConfig,
   type Reviewer,
   type ReviewThinking,
@@ -104,8 +106,21 @@ export function accessAction(call: AccessCall, cwd: string): FileAction | Networ
     edits: edits
       .slice(0, maxEdits)
       .map((edit) => ({ oldText: text(edit?.oldText), newText: text(edit?.newText) })),
-    ...(edits.length > maxEdits && { content_bytes: Buffer.byteLength(JSON.stringify(edits)) }),
   };
+}
+
+/**
+ * A reason `call` must go to the operator, checked on the whole call before
+ * it is cut down for the reviewer: the mandatory checks see the full command,
+ * and an edit whose replacements would not all be shown is never reviewed,
+ * since an allow applies every one of them. (Long text inside a shown
+ * replacement or a write is cut in the middle with a marker the reviewer sees.)
+ */
+export function accessAlwaysAskReason(call: AccessCall, action: FileAction | NetworkAction) {
+  if (call.tool === "network_access") return networkAlwaysAskReason(call.command);
+  if (call.tool === "edit" && Array.isArray(call.edits) && call.edits.length > maxEdits)
+    return `more than ${maxEdits} replacements in one edit`;
+  return forcedAskReason(action);
 }
 
 export type AccessReviewResult =
@@ -195,6 +210,7 @@ export function createAccessReview(
           transcriptRecords(ctx.sessionManager?.getBranch?.() ?? []),
           deps.reviewExec,
           cancel,
+          accessAlwaysAskReason(call, action),
         );
       } catch {
         // Cancelled: the operation or session ended; grant nothing.

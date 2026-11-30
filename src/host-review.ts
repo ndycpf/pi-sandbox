@@ -260,11 +260,12 @@ const persistentWrites: [RegExp, string][] = [
 
 /**
  * A reason a network access must be shown to the operator: a command that
- * names credentials or pipes a download into a shell.
+ * names credentials or pipes a download into a shell. Pass the whole command,
+ * not the truncated one in the planned action.
  */
-export function networkAlwaysAskReason(action: NetworkAction) {
-  if (credentials.test(action.trigger.command)) return "credentials";
-  if (pipeToShell.test(action.trigger.command)) return "piping into a shell";
+export function networkAlwaysAskReason(command: string) {
+  if (credentials.test(command)) return "credentials";
+  if (pipeToShell.test(command)) return "piping into a shell";
   return undefined;
 }
 
@@ -484,14 +485,14 @@ export function actionKind(action: ReviewAction): ActionKind {
 /** A reason `action` must be shown to the operator whatever the reviewer says. */
 export function forcedAskReason(action: ReviewAction) {
   if (action.tool === "host_bash") return alwaysAskReason(action.command.at(-1) ?? "");
-  if (action.tool === "network_access") return networkAlwaysAskReason(action);
+  if (action.tool === "network_access") return networkAlwaysAskReason(action.trigger.command);
   return fileAlwaysAskReason(action);
 }
 
 /**
  * Ask the reviewer about one planned action (a host command, a file access or
- * a network access). Never throws unless `cancel` fires: errors, timeouts and unparseable answers become "ask", so the
- * operator decides.
+ * a network access). Never throws unless `cancel` fires: errors, timeouts
+ * and unparseable answers become "ask", so the operator decides.
  */
 export async function reviewAction(
   reviewer: Reviewer,
@@ -500,8 +501,12 @@ export async function reviewAction(
   records: string[],
   exec: ReviewExec | undefined,
   cancel: AbortSignal,
+  /**
+   * Checked instead of `forcedAskReason(action)` when the caller has the
+   * untruncated call; the planned action may omit part of it.
+   */
+  forced = forcedAskReason(action),
 ): Promise<Verdict> {
-  const forced = forcedAskReason(action);
   if (forced) return { decision: "ask", reason: `Always needs the operator: ${forced}.` };
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(config.timeoutSeconds * 1000)]);
   let stop: (() => void) | undefined;

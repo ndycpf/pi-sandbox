@@ -13,6 +13,12 @@ import { Type } from "typebox";
 
 import type { SpawnedTask } from "./background-session.ts";
 
+import {
+  type AccessCall,
+  type AccessReviewDeps,
+  createAccessReview,
+  resolveAccessReviewConfig,
+} from "./access-review.ts";
 import { createBackgroundSession } from "./background-session.ts";
 import { BACKGROUND_TOOL } from "./background-tool.ts";
 import {
@@ -24,9 +30,7 @@ import {
   resolveBackgroundBashConfig,
   resolveHostBashConfig,
 } from "./config.ts";
-import { createFileReview, type FileReviewDeps, type FileToolCall } from "./file-review.ts";
 import { registerHostBash } from "./host-bash.ts";
-import { resolveHostReviewConfig } from "./host-review.ts";
 import {
   canonicalizePath,
   domainIsAllowed,
@@ -62,8 +66,8 @@ import {
 } from "./ui.ts";
 
 export type SandboxExtensionDeps = {
-  /** Overrides for the read/write auto-reviewer (tests). */
-  fileReview?: FileReviewDeps;
+  /** Overrides for the permission-prompt auto-reviewer (tests). */
+  accessReview?: AccessReviewDeps;
 };
 
 export function createSandboxExtension(deps: SandboxExtensionDeps = {}) {
@@ -92,14 +96,11 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
   let hostBash: ReturnType<typeof registerHostBash> | undefined;
   let projectTrusted = false;
   const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
-  // fileReview is global-only, so project trust does not change it.
+  // accessReview is global-only, so project trust does not change it.
   // The auto-reviewer reads through the sandbox, read-only and offline.
-  const fileReview = createFileReview(
-    (cwd) => resolveHostReviewConfig(loadConfig(cwd, false).fileReview, "fileReview"),
-    {
-      reviewExec: reviewSandbox.exec,
-      ...deps.fileReview,
-    },
+  const accessReview = createAccessReview(
+    (cwd) => resolveAccessReviewConfig(loadConfig(cwd, false).accessReview),
+    { reviewExec: reviewSandbox.exec, ...deps.accessReview },
   );
   const backgroundConfig = (cwd: string) =>
     resolveBackgroundBashConfig(loadConfig(cwd, projectTrusted).backgroundBash);
@@ -199,7 +200,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     hostBash?.start(ctx);
-    fileReview.start(ctx);
+    accessReview.start(ctx);
     // Tasks started while the sandbox was off must not keep running
     // unsandboxed, and none may start until it is on.
     return changeSandbox("enable", async () => {
@@ -236,7 +237,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
 
     hostBash?.stop();
-    fileReview.stop(ctx);
+    accessReview.stop(ctx);
     cancelPermissionPrompts(pi);
     // No task may start while the sandbox is torn down.
     return changeSandbox("disable", async () => {
@@ -541,6 +542,23 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     if (sandboxInitialized && !config.network?.disabled && bashCommand !== undefined) {
       for (const domain of extractDomainsFromCommand(bashCommand)) {
         if (!domainIsAllowed(domain, effectiveDomains(ctx.cwd))) {
+          // A denied domain stays blocked by the proxy whatever is granted.
+          const denied = domainIsAllowed(domain, config.network?.deniedDomains ?? []);
+          const verdict = denied
+            ? ({ decision: "ask" } as const)
+            : await accessReview.review(ctx, {
+                tool: "network_access",
+                host: domain,
+                via: event.toolName,
+                command: bashCommand,
+              });
+          if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
+          if (verdict.decision === "allow") {
+            // The sandbox proxy enforces allowedDomains, so letting the command
+            // through needs a grant: this exact host, for this session only.
+            await applyChoice("session", "domain", domain, ctx.cwd);
+            continue;
+          }
           const choice = await promptDomainBlock(
             pi,
             ctx,
@@ -553,6 +571,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
               reason: `Network access to "${domain}" is blocked (not in allowedDomains).`,
             };
           }
+          accessReview.operatorAnswered();
           await applyChoice(choice.action, "domain", choice.value, ctx.cwd);
         }
       }
@@ -562,14 +581,14 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
       const path = canonicalizePath(event.input.path, ctx.cwd);
       if (!matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) {
         const { offset, limit } = event.input;
-        const verdict = await fileReview.review(ctx, { tool: "read", path, offset, limit });
+        const verdict = await accessReview.review(ctx, { tool: "read", path, offset, limit });
         if (verdict.decision === "allow") return;
         if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
         const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
         if (choice.action === "abort") {
           return { block: true, reason: `Sandbox: read access denied for "${path}"` };
         }
-        fileReview.operatorAnswered();
+        accessReview.operatorAnswered();
         await applyChoice(choice.action, "read", choice.value, ctx.cwd);
         return;
       }
@@ -577,7 +596,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
       const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
-      const call: FileToolCall = isToolCallEventType("write", event)
+      const call: AccessCall = isToolCallEventType("write", event)
         ? { tool: "write", path, content: event.input.content }
         : {
             tool: "edit",
@@ -592,7 +611,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
         baseCwd: ctx.cwd,
         // denyWrite is decided before this runs and is never reviewed.
         review: async () => {
-          const verdict = await fileReview.review(ctx, call);
+          const verdict = await accessReview.review(ctx, call);
           if (verdict.decision === "deny") reviewDenial = verdict.reason;
           return verdict.decision;
         },
@@ -603,7 +622,7 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
             path,
             config.permissionPromptTimeoutSeconds,
           );
-          if (choice.action !== "abort") fileReview.operatorAnswered();
+          if (choice.action !== "abort") accessReview.operatorAnswered();
           return choice;
         },
         saveWritePermission: (choice, value) => applyChoice(choice, "write", value, ctx.cwd),
@@ -682,14 +701,14 @@ function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
     }
     if (sandboxEnabled) {
       hostBash?.start(ctx);
-      fileReview.start(ctx);
+      accessReview.start(ctx);
     }
     await enableSandbox(ctx, true);
   }
 
   pi.on("session_shutdown", async () => {
     hostBash?.stop();
-    fileReview.stop();
+    accessReview.stop();
     cancelPermissionPrompts(pi);
     await background.detach();
     if (!sandboxInitialized) return;

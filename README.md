@@ -384,64 +384,87 @@ provider you configured. Use auto-review for convenience
 on a machine and model you trust, not as a security boundary; keep `mode:
 "human"` where a wrong `allow` would be costly.
 
-### Read/write auto-review (optional)
+### Permission prompt auto-review (optional)
 
-The same LLM reviewer can decide blocked `read`, `write` and `edit` tool calls
-first, so a read of a file outside `allowRead` or a write outside `allowWrite`
-does not always need the permission prompt. It is off by default and, like
-`hostBash`, can only be turned on in the **global** config; a `fileReview`
-entry in a project `.pi/sandbox.json` is ignored. It takes the same fields as
-`hostBash.review` (it does not need `hostBash` to be enabled):
+The same LLM reviewer can answer the sandbox's permission prompts first: a
+`read` outside `allowRead`, a `write` or `edit` outside `allowWrite`, and a
+`bash` or `bash_background` command that names a host outside `allowedDomains`.
+It is off by default and, like `hostBash`, can only be turned on in the
+**global** config; an `accessReview` entry in a project `.pi/sandbox.json` is
+ignored. It takes the same fields as `hostBash.review` (it does not need
+`hostBash` to be enabled), plus a switch for each kind of prompt:
 
 ```jsonc
 {
-  "fileReview": {
+  "accessReview": {
     "mode": "auto",
     "model": "anthropic/claude-haiku-4-5",
+    // Which prompts the reviewer answers first. Each defaults to true;
+    // false always prompts you for that kind.
+    "read": true,    // read tool
+    "write": true,   // write and edit tools
+    "domain": true,  // bash / bash_background network access
     // Optional, as for hostBash.review:
     // "policyFile", "timeoutSeconds", "thinking", "binaries".
-    // The log is ~/.pi/agent/file-review.log.
+    // The log is ~/.pi/agent/access-review.log.
     "log": { "enabled": true, "maxBytes": 1048576, "files": 3 }
   }
 }
 ```
 
-The reviewer only sees calls that would otherwise prompt you. Paths already in
-`allowRead`/`allowWrite` are not reviewed, and `denyWrite` is still a hard
-block that is never reviewed. Its instructions are the host_bash reviewer's
-(Codex's policy, your `policyFile`), with the action described as a file
-access by Pi's in-process tools instead of a host command. Its user message has
-the same transcript records and a planned action JSON with `tool` (`read`,
-`write` or `edit`), the resolved `path`, `cwd`, which rule list it is outside
-(`allowRead` or `allowWrite`), and for `read` the `offset`/`limit`, for `write`
-the new `content` and for `edit` the replacements (each cut to a few KiB, with
-the full size). It has the same read-only, offline `read` and `ls` checks.
+The reviewer only sees calls that would otherwise prompt you. Paths and hosts
+already allowed are not reviewed; `denyWrite` and `deniedDomains` stay hard
+blocks that are never reviewed; `!` commands you type and `/sandbox-allow` and
+`sandbox_request_access` always prompt you. Its instructions are the host_bash
+reviewer's (Codex's policy, your `policyFile`), with the action described as a
+file access by Pi's in-process tools or as network access for a sandboxed
+command. Its user message has the same transcript records and a planned action
+JSON:
 
-- **allow** lets that one call through without a prompt. It grants nothing:
-  no session, project or global rule is added, and the next call outside the
-  rules is reviewed again.
+- read/write/edit: `tool`, the resolved `path`, `cwd`, which rule list it is
+  outside (`allowRead` or `allowWrite`), and for `read` the `offset`/`limit`,
+  for `write` the new `content` and for `edit` the replacements (each cut to a
+  few KiB, with the full size);
+- domain: `tool: "network_access"`, the `host`, `cwd`, and the `trigger` tool
+  and command (cut to 8 KiB).
+
+It has the same read-only, offline `read` and `ls` checks.
+
+- **allow** for a read, write or edit lets that one call through. It grants
+  nothing: the next call outside the rules is reviewed again.
+- **allow** for a domain adds that exact host for the rest of the session, as
+  if you chose "Allow for this session only", because the sandbox's network
+  proxy enforces `allowedDomains` for the command and anything it starts. It
+  is never written to a config file.
 - **deny** blocks the call and returns the rationale to the agent with Codex's
-  rejection instructions. After 3 denials in a row, file auto-review pauses
-  for the rest of the session and every blocked call is prompted.
+  rejection instructions. After 3 denials in a row (of any kind), auto-review
+  pauses for the rest of the session and every prompt is shown to you.
 - An error, a timeout or an unusable answer, and a high-risk allow without
   enough user authorization, shows you the normal permission prompt, where
   you can still grant a session, project or global rule.
 
-Some accesses always come to you whatever the reviewer would say: reads and
-writes of secret or credential files (the same list the reviewer itself never
-reads: `.env*`, keys, `~/.ssh`, `~/.aws`, `~/.pi/agent/auth.json`, ...), and
-writes to Pi's agent directory (`~/.pi/agent`, which holds `sandbox.json` and
-extensions) or any `.pi` directory, shell startup files, `.git` internals
-(hooks and configuration run code) and login items or services.
+Some accesses always come to you whatever the reviewer would say:
+
+- reads and writes of secret or credential files (the same list the reviewer
+  itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`,
+  `~/.pi/agent/auth.json`, ...);
+- writes to Pi's agent directory (`~/.pi/agent`, which holds `sandbox.json`
+  and extensions) or any `.pi` directory, shell startup files, `.git`
+  internals (hooks and configuration run code), and login items or services;
+- domains for a command that names credentials or pipes into a shell
+  (`curl ... | sh`).
 
 Auto-review runs only where the prompt could be shown instead (a session with
-a UI). The status bar shows `files: auto-review (<model>)`, each decision is a
-notification, and every review is appended to `~/.pi/agent/file-review.log`
-(rotated like the host_bash log). The cautions under host_bash auto-review
-apply here too: an allowed read sends the file to the agent and its model
-provider, file contents and transcript text can try to talk the reviewer into
-`allow`, and each review sends the transcript and the planned action, including
-the content to be written, to the reviewer's provider.
+a UI). The status bar shows `access: auto-review <kinds> (<model>)`, each
+decision is a notification, and every review is appended to
+`~/.pi/agent/access-review.log` (rotated like the host_bash log). The cautions
+under host_bash auto-review apply here too: an allowed read sends the file to
+the agent and its model provider, an allowed host can receive whatever later
+commands in the session send it, file contents and transcript text can try to
+talk the reviewer into `allow`, and each review sends the transcript and the
+planned action, including the content to be written, to the reviewer's
+provider. Hosts are found only in literal URLs in the command, as for the
+prompt; the proxy still blocks any other host.
 
 ### Background tasks
 
@@ -539,9 +562,9 @@ but not start sandboxed ones).
 
 | Rule | Behaviour |
 |------|-----------|
-| Domain not in `allowedDomains` | Prompted (bash and `!cmd`, unless `sandboxUserShell` is disabled) |
-| Path not in `allowRead` or `allowWrite` | Prompted (read tool), or reviewed first with `fileReview`; granting adds to `allowRead` |
-| Path not in `allowWrite` | Prompted (write/edit tools), or reviewed first with `fileReview` |
+| Domain not in `allowedDomains` | Prompted (bash and `!cmd`, unless `sandboxUserShell` is disabled), or reviewed first with `accessReview` (bash only) |
+| Path not in `allowRead` or `allowWrite` | Prompted (read tool), or reviewed first with `accessReview`; granting adds to `allowRead` |
+| Path not in `allowWrite` | Prompted (write/edit tools), or reviewed first with `accessReview` |
 | Path in `denyWrite` | Hard-blocked, no prompt |
 | Domain in `deniedDomains` | Hard-blocked at OS level, no prompt |
 

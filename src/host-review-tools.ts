@@ -29,7 +29,7 @@ const binaryCandidates = {
 } as const;
 
 /**
- * Validate `<key>.binaries` (`hostBash.review` or `fileReview`). Each entry overrides the default
+ * Validate `<key>.binaries` (`hostBash.review` or `accessReview`). Each entry overrides the default
  * candidates and must be an absolute path; unset entries use the first
  * candidate that exists.
  */

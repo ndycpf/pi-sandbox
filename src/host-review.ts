@@ -97,7 +97,7 @@ export function resolveReviewLogConfig(value: unknown): ReviewLogConfig {
 }
 
 /**
- * Validate a global review entry (`hostBash.review` or `fileReview`, named by
+ * Validate a global review entry (`hostBash.review` or `accessReview`, named by
  * `key` in errors). Anything invalid means human review.
  */
 export function resolveHostReviewConfig(value: unknown, key = "hostBash.review"): HostReviewConfig {
@@ -180,7 +180,21 @@ export type FileAction = {
   edits?: { oldText: string; newText: string }[];
 };
 
-export type ReviewAction = PlannedAction | FileAction;
+/**
+ * A sandboxed command's request to reach a host outside `allowedDomains`, in
+ * the shape of Codex's network-access review.
+ */
+export type NetworkAction = {
+  tool: "network_access";
+  /** Lowercased host found in the command. */
+  host: string;
+  cwd: string;
+  outside: "allowedDomains";
+  /** The call that will connect, with its command truncated. */
+  trigger: { tool: string; command: string };
+};
+
+export type ReviewAction = PlannedAction | FileAction | NetworkAction;
 
 export type Assessment = {
   outcome: "allow" | "deny";
@@ -214,11 +228,12 @@ export type Reviewer = (
 // spell the same action another way. The reviewer is the main check.
 const credentials =
   /\.ssh|\.gnupg|\.aws|\.netrc|\.kube|\.docker\/config|keychain|id_(rsa|ed25519|ecdsa)|security\s+find-|gh\s+auth\s+token/i;
+const pipeToShell = /\|\s*(ba|z|da|k)?sh\b/m;
 const alwaysAsk: [RegExp, string][] = [
   [/(^|[^\w-])(sudo|doas|su|pkexec)(\s|$)/m, "privilege escalation"],
   [/(^|[^\w-])rm\s+(-\S*\s+)*-\S*[rRf]/m, "recursive or forced delete"],
   [/(^|[^\w-])(mkfs\S*|dd|diskutil|shred|wipefs)\s/m, "disk-level write"],
-  [/\|\s*(ba|z|da|k)?sh\b/m, "piping into a shell"],
+  [pipeToShell, "piping into a shell"],
   [credentials, "credentials"],
   [/(^|\s)(eval|exec)\s|base64\s+(-d|--decode)|\bxxd\s+-r/m, "obfuscated or indirect execution"],
 ];
@@ -242,6 +257,16 @@ const persistentWrites: [RegExp, string][] = [
   ],
   [/(^|\/)\.pi(\/|$)/, "Pi or sandbox configuration"],
 ];
+
+/**
+ * A reason a network access must be shown to the operator: a command that
+ * names credentials or pipes a download into a shell.
+ */
+export function networkAlwaysAskReason(action: NetworkAction) {
+  if (credentials.test(action.trigger.command)) return "credentials";
+  if (pipeToShell.test(action.trigger.command)) return "piping into a shell";
+  return undefined;
+}
 
 /**
  * A reason a file access must be shown to the operator, or undefined: secret
@@ -465,7 +490,9 @@ export async function reviewCommand(
   const forced =
     action.tool === "host_bash"
       ? alwaysAskReason(action.command.at(-1) ?? "")
-      : fileAlwaysAskReason(action);
+      : action.tool === "network_access"
+        ? networkAlwaysAskReason(action)
+        : fileAlwaysAskReason(action);
   if (forced) return { decision: "ask", reason: `Always needs the operator: ${forced}.` };
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(config.timeoutSeconds * 1000)]);
   let stop: (() => void) | undefined;
@@ -479,7 +506,11 @@ export async function reviewCommand(
   try {
     const system = reviewSystemPrompt(
       config,
-      action.tool === "host_bash" ? "host_bash" : "file_access",
+      action.tool === "host_bash"
+        ? "host_bash"
+        : action.tool === "network_access"
+          ? "network_access"
+          : "file_access",
     );
     const text = await Promise.race([
       reviewer(system, reviewRequest(records, action), signal, tools),

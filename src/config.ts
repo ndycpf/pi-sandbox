@@ -28,6 +28,11 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
   permissionPromptTimeoutSeconds?: number;
   /** Operator-approved host Bash tool. Global-only; project values are ignored. */
   hostBash?: Partial<Omit<HostBashConfig, "review">> & { review?: Partial<HostReviewConfig> };
+  /**
+   * Who approves read/write/edit tool calls outside allowRead/allowWrite: the
+   * operator only, or an LLM reviewer first. Global-only; project values are ignored.
+   */
+  fileReview?: Partial<HostReviewConfig>;
   /** Sandboxed long-running commands (`bash_background`). */
   backgroundBash?: Partial<BackgroundBashConfig>;
   network?: NonNullable<SandboxRuntimeConfig["network"]> & {
@@ -221,6 +226,8 @@ export function mergeConfigLayers(
     allowProcessSignals: globalConfig.allowProcessSignals === true,
     // Host execution bypasses the sandbox; a project file must not enable or widen it.
     hostBash: resolveHostBashConfig(globalConfig.hostBash),
+    // An auto-approved read or write skips the operator; a project must not turn it on.
+    fileReview: resolveHostReviewConfig(globalConfig.fileReview, "fileReview"),
     // Sandboxed, so a project may turn it on; the merged entry is validated.
     backgroundBash: resolveBackgroundBashConfig({
       ...(typeof globalConfig.backgroundBash === "object" ? globalConfig.backgroundBash : {}),

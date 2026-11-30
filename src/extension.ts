@@ -24,7 +24,9 @@ import {
   resolveBackgroundBashConfig,
   resolveHostBashConfig,
 } from "./config.ts";
+import { createFileReview, type FileReviewDeps, type FileToolCall } from "./file-review.ts";
 import { registerHostBash } from "./host-bash.ts";
+import { resolveHostReviewConfig } from "./host-review.ts";
 import {
   canonicalizePath,
   domainIsAllowed,
@@ -59,7 +61,18 @@ import {
   warnIfLinuxUnenforcedGlobs,
 } from "./ui.ts";
 
-export default function (pi: ExtensionAPI) {
+export type SandboxExtensionDeps = {
+  /** Overrides for the read/write auto-reviewer (tests). */
+  fileReview?: FileReviewDeps;
+};
+
+export function createSandboxExtension(deps: SandboxExtensionDeps = {}) {
+  return (pi: ExtensionAPI) => sandboxExtension(pi, deps);
+}
+
+export default createSandboxExtension();
+
+function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
   const sandboxManager = createSandboxManager();
   const reviewSandbox = createReviewSandbox(sandboxManager);
   pi.registerFlag("no-sandbox", {
@@ -79,6 +92,15 @@ export default function (pi: ExtensionAPI) {
   let hostBash: ReturnType<typeof registerHostBash> | undefined;
   let projectTrusted = false;
   const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
+  // fileReview is global-only, so project trust does not change it.
+  // The auto-reviewer reads through the sandbox, read-only and offline.
+  const fileReview = createFileReview(
+    (cwd) => resolveHostReviewConfig(loadConfig(cwd, false).fileReview, "fileReview"),
+    {
+      reviewExec: reviewSandbox.exec,
+      ...deps.fileReview,
+    },
+  );
   const backgroundConfig = (cwd: string) =>
     resolveBackgroundBashConfig(loadConfig(cwd, projectTrusted).backgroundBash);
   // Long-running tasks belong to this session and this sandbox: they are
@@ -177,6 +199,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     hostBash?.start(ctx);
+    fileReview.start(ctx);
     // Tasks started while the sandbox was off must not keep running
     // unsandboxed, and none may start until it is on.
     return changeSandbox("enable", async () => {
@@ -213,6 +236,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     hostBash?.stop();
+    fileReview.stop(ctx);
     cancelPermissionPrompts(pi);
     // No task may start while the sandbox is torn down.
     return changeSandbox("disable", async () => {
@@ -537,10 +561,15 @@ export default function (pi: ExtensionAPI) {
     if (isToolCallEventType("read", event)) {
       const path = canonicalizePath(event.input.path, ctx.cwd);
       if (!matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) {
+        const { offset, limit } = event.input;
+        const verdict = await fileReview.review(ctx, { tool: "read", path, offset, limit });
+        if (verdict.decision === "allow") return;
+        if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
         const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
         if (choice.action === "abort") {
           return { block: true, reason: `Sandbox: read access denied for "${path}"` };
         }
+        fileReview.operatorAnswered();
         await applyChoice(choice.action, "read", choice.value, ctx.cwd);
         return;
       }
@@ -548,14 +577,41 @@ export default function (pi: ExtensionAPI) {
 
     if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
       const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
+      const call: FileToolCall = isToolCallEventType("write", event)
+        ? { tool: "write", path, content: event.input.content }
+        : {
+            tool: "edit",
+            path,
+            edits: (event.input as { edits: { oldText: string; newText: string }[] }).edits,
+          };
+      let reviewDenial: string | undefined;
       const writePermission = await resolveWritePermission({
         path,
         allowWrite: effectiveWritePaths(ctx.cwd),
         denyWrite: config.filesystem?.denyWrite ?? [],
         baseCwd: ctx.cwd,
-        prompt: (path) => promptWriteBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds),
+        // denyWrite is decided before this runs and is never reviewed.
+        review: async () => {
+          const verdict = await fileReview.review(ctx, call);
+          if (verdict.decision === "deny") reviewDenial = verdict.reason;
+          return verdict.decision;
+        },
+        prompt: async (path) => {
+          const choice = await promptWriteBlock(
+            pi,
+            ctx,
+            path,
+            config.permissionPromptTimeoutSeconds,
+          );
+          if (choice.action !== "abort") fileReview.operatorAnswered();
+          return choice;
+        },
         saveWritePermission: (choice, value) => applyChoice(choice, "write", value, ctx.cwd),
       });
+      if (writePermission.action === "reviewed") return;
+      if (writePermission.action === "review-denied") {
+        return { block: true, reason: reviewDenial! };
+      }
       if (writePermission.action === "deny") {
         return {
           block: true,
@@ -624,12 +680,16 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("Sandbox disabled via config", "info");
       return;
     }
-    if (sandboxEnabled) hostBash?.start(ctx);
+    if (sandboxEnabled) {
+      hostBash?.start(ctx);
+      fileReview.start(ctx);
+    }
     await enableSandbox(ctx, true);
   }
 
   pi.on("session_shutdown", async () => {
     hostBash?.stop();
+    fileReview.stop();
     cancelPermissionPrompts(pi);
     await background.detach();
     if (!sandboxInitialized) return;

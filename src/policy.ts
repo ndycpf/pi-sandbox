@@ -18,6 +18,7 @@ export async function resolveWritePermission({
   allowWrite,
   denyWrite,
   baseCwd,
+  review,
   prompt,
   saveWritePermission,
 }: {
@@ -25,6 +26,8 @@ export async function resolveWritePermission({
   allowWrite: string[];
   denyWrite: string[];
   baseCwd?: string;
+  /** Asked before the prompt; "allow" lets this call through without a grant. */
+  review?: () => Promise<"allow" | "deny" | "ask">;
   prompt: (path: string) => Promise<{
     action: "abort" | "session" | "project" | "global";
     value: string;
@@ -33,6 +36,10 @@ export async function resolveWritePermission({
 }) {
   const policy = decideWritePolicy(path, allowWrite, denyWrite, baseCwd);
   if (policy !== "prompt") return { action: policy };
+
+  const reviewed = await review?.();
+  if (reviewed === "allow") return { action: "reviewed" };
+  if (reviewed === "deny") return { action: "review-denied" };
 
   const choice = await prompt(path);
   if (choice.action === "abort") return { action: "abort", value: choice.value };

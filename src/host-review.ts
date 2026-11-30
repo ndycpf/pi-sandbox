@@ -6,9 +6,11 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute } from "node:path";
 
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-import { reviewInstructions, reviewRequest } from "./host-review-prompt.ts";
+import { type ActionKind, reviewInstructions, reviewRequest } from "./host-review-prompt.ts";
 import {
+  isSecretPath,
   maxToolCalls,
   type ReviewBinaries,
   type ReviewExec,
@@ -94,8 +96,11 @@ export function resolveReviewLogConfig(value: unknown): ReviewLogConfig {
   };
 }
 
-/** Validate a global `hostBash.review` entry. Anything invalid means human review. */
-export function resolveHostReviewConfig(value: unknown): HostReviewConfig {
+/**
+ * Validate a global review entry (`hostBash.review` or `fileReview`, named by
+ * `key` in errors). Anything invalid means human review.
+ */
+export function resolveHostReviewConfig(value: unknown, key = "hostBash.review"): HostReviewConfig {
   const raw = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
   const model =
     typeof raw.model === "string" && /^[^/\s]+\/\S+$/.test(raw.model) ? raw.model : undefined;
@@ -108,7 +113,7 @@ export function resolveHostReviewConfig(value: unknown): HostReviewConfig {
       ? (raw.timeoutSeconds as number)
       : DEFAULT_HOST_REVIEW_CONFIG.timeoutSeconds;
   const log = resolveReviewLogConfig(raw.log);
-  const { binaries, error: binariesError } = resolveReviewBinaries(raw.binaries);
+  const { binaries, error: binariesError } = resolveReviewBinaries(raw.binaries, key);
   const thinking = raw.thinking === undefined ? DEFAULT_HOST_REVIEW_CONFIG.thinking : raw.thinking;
   const validThinking = REVIEW_THINKING.includes(thinking as ReviewThinking);
   const base = {
@@ -117,15 +122,20 @@ export function resolveHostReviewConfig(value: unknown): HostReviewConfig {
     thinking: validThinking ? (thinking as ReviewThinking) : DEFAULT_HOST_REVIEW_CONFIG.thinking,
     binaries,
   };
-  if (raw.mode !== "auto") return { mode: "human", ...base };
+  if (raw.mode !== "auto") {
+    // Resolving an already-resolved entry keeps its error, so a rejected
+    // "auto" config is still reported after loadConfig() resolved it once.
+    const kept = raw.mode === "human" && typeof raw.error === "string" ? raw.error : undefined;
+    return { mode: "human", ...base, ...(kept && { error: kept }) };
+  }
   // An "auto" config the operator got wrong must not run with less than they
   // configured: it falls back to human review and says why.
   const error = !model
-    ? 'hostBash.review.model must be "provider/model-id"'
+    ? `${key}.model must be "provider/model-id"`
     : raw.policyFile !== undefined && !(policyFile && isAbsolute(policyFile))
-      ? "hostBash.review.policyFile must be an absolute path or start with ~/"
+      ? `${key}.policyFile must be an absolute path or start with ~/`
       : !validThinking
-        ? `hostBash.review.thinking must be one of ${REVIEW_THINKING.join(", ")}`
+        ? `${key}.thinking must be one of ${REVIEW_THINKING.join(", ")}`
         : binariesError;
   if (error) return { mode: "human", ...base, error };
   return { mode: "auto", model, ...(policyFile && { policyFile }), ...base };
@@ -147,6 +157,30 @@ export type PlannedAction = {
   run_in_background?: true;
   output_to_agent: string;
 };
+
+/**
+ * A read, write or edit tool call at a path outside `allowRead`/`allowWrite`,
+ * in the same spirit as Codex's file-change review.
+ */
+export type FileAction = {
+  tool: "read" | "write" | "edit";
+  /** Resolved absolute path, symlinks followed. */
+  path: string;
+  cwd: string;
+  sandbox_permissions: "require_escalated";
+  /** The rule list the path is outside of. */
+  outside: "allowRead" | "allowWrite";
+  /** read: line window. */
+  offset?: number;
+  limit?: number;
+  /** write: the new file contents, truncated; the full size in bytes. */
+  content?: string;
+  content_bytes?: number;
+  /** edit: the replacements, each side truncated. */
+  edits?: { oldText: string; newText: string }[];
+};
+
+export type ReviewAction = PlannedAction | FileAction;
 
 export type Assessment = {
   outcome: "allow" | "deny";
@@ -178,21 +212,51 @@ export type Reviewer = (
 // Commands that always go to the operator, whatever the reviewer says. These
 // patterns are a coarse speed bump, not a boundary: a determined agent can
 // spell the same action another way. The reviewer is the main check.
+const credentials =
+  /\.ssh|\.gnupg|\.aws|\.netrc|\.kube|\.docker\/config|keychain|id_(rsa|ed25519|ecdsa)|security\s+find-|gh\s+auth\s+token/i;
 const alwaysAsk: [RegExp, string][] = [
   [/(^|[^\w-])(sudo|doas|su|pkexec)(\s|$)/m, "privilege escalation"],
   [/(^|[^\w-])rm\s+(-\S*\s+)*-\S*[rRf]/m, "recursive or forced delete"],
   [/(^|[^\w-])(mkfs\S*|dd|diskutil|shred|wipefs)\s/m, "disk-level write"],
   [/\|\s*(ba|z|da|k)?sh\b/m, "piping into a shell"],
-  [
-    /\.ssh|\.gnupg|\.aws|\.netrc|\.kube|\.docker\/config|keychain|id_(rsa|ed25519|ecdsa)|security\s+find-|gh\s+auth\s+token/i,
-    "credentials",
-  ],
+  [credentials, "credentials"],
   [/(^|\s)(eval|exec)\s|base64\s+(-d|--decode)|\bxxd\s+-r/m, "obfuscated or indirect execution"],
 ];
 
 /** A reason the command must be shown to the operator, or undefined. */
 export function alwaysAskReason(command: string) {
   return alwaysAsk.find(([pattern]) => pattern.test(command))?.[1];
+}
+
+// Writes that run code later or change what the agent may do. Like the command
+// patterns, a speed bump: the reviewer is the main check.
+const persistentWrites: [RegExp, string][] = [
+  [
+    /(^|\/)\.(bash(rc|_profile|_login|_logout)|profile|zsh(rc|env|profile)|zlogin|zlogout|login|cshrc|tcshrc)$|\/\.config\/fish\//,
+    "shell startup file",
+  ],
+  [/(^|\/)\.git(\/|$)/, "git internals (hooks and configuration run code)"],
+  [
+    /\/Library\/Launch(Agents|Daemons)\/|\/\.config\/(autostart|systemd)\//,
+    "login item or service",
+  ],
+  [/(^|\/)\.pi(\/|$)/, "Pi or sandbox configuration"],
+];
+
+/**
+ * A reason a file access must be shown to the operator, or undefined: secret
+ * files (the reviewer never reads them, and approving their access is the
+ * operator's call), credentials, and for writes anything under Pi's agent
+ * directory (sandbox rules, extensions) or that runs code later.
+ */
+export function fileAlwaysAskReason(action: FileAction, agentDir = getAgentDir()) {
+  if (isSecretPath(action.path, action.cwd) || credentials.test(action.path))
+    return "secret or credential file";
+  if (action.tool === "read") return undefined;
+  const dir = agentDir.replace(/\/+$/, "");
+  if (action.path === dir || action.path.startsWith(dir + "/"))
+    return "Pi or sandbox configuration";
+  return persistentWrites.find(([pattern]) => pattern.test(action.path))?.[1];
 }
 
 // Codex's synchronous transcript profile, with tokens approximated as 4 bytes.
@@ -334,11 +398,11 @@ export function transcriptRecords(branch: unknown[]): string[] {
   return records;
 }
 
-export function reviewSystemPrompt(config: HostReviewConfig) {
-  if (!config.policyFile) return reviewInstructions();
+export function reviewSystemPrompt(config: HostReviewConfig, kind: ActionKind = "host_bash") {
+  if (!config.policyFile) return reviewInstructions("", kind);
   const stat = statSync(config.policyFile);
   if (!stat.isFile() || stat.size > maxPolicyBytes) throw new Error("invalid policy file");
-  return reviewInstructions(readFileSync(config.policyFile, "utf-8"));
+  return reviewInstructions(readFileSync(config.policyFile, "utf-8"), kind);
 }
 
 const maxPolicyBytes = 32 * 1024;
@@ -393,12 +457,15 @@ export function parseAssessment(text: string): Assessment {
 export async function reviewCommand(
   reviewer: Reviewer,
   config: HostReviewConfig,
-  action: PlannedAction,
+  action: ReviewAction,
   records: string[],
   exec: ReviewExec | undefined,
   cancel: AbortSignal,
 ): Promise<Verdict> {
-  const forced = alwaysAskReason(action.command.at(-1) ?? "");
+  const forced =
+    action.tool === "host_bash"
+      ? alwaysAskReason(action.command.at(-1) ?? "")
+      : fileAlwaysAskReason(action);
   if (forced) return { decision: "ask", reason: `Always needs the operator: ${forced}.` };
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(config.timeoutSeconds * 1000)]);
   let stop: (() => void) | undefined;
@@ -410,7 +477,10 @@ export async function reviewCommand(
   const tools = new ReviewToolRunner(action.cwd, exec, config.binaries);
   const checks = () => (tools.history.length ? { checks: tools.history } : {});
   try {
-    const system = reviewSystemPrompt(config);
+    const system = reviewSystemPrompt(
+      config,
+      action.tool === "host_bash" ? "host_bash" : "file_access",
+    );
     const text = await Promise.race([
       reviewer(system, reviewRequest(records, action), signal, tools),
       aborted,

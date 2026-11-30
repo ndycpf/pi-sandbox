@@ -1,0 +1,458 @@
+import type { Component, TUI } from "@earendil-works/pi-tui";
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+
+import {
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionToolContext,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+
+import { mergeConfigLayers, DEFAULT_CONFIG } from "../src/config.ts";
+import { createSandboxExtension } from "../src/extension.ts";
+import { createFileReview, fileAction } from "../src/file-review.ts";
+import { reviewInstructions } from "../src/host-review-prompt.ts";
+import {
+  DEFAULT_HOST_REVIEW_CONFIG,
+  DEFAULT_REVIEW_LOG_CONFIG,
+  type FileAction,
+  fileAlwaysAskReason,
+  type HostReviewConfig,
+  resolveHostReviewConfig,
+  type Reviewer,
+} from "../src/host-review.ts";
+import { resolveWritePermission } from "../src/policy.ts";
+
+const auto: HostReviewConfig = {
+  mode: "auto",
+  model: "fake/reviewer",
+  timeoutSeconds: 30,
+  log: DEFAULT_REVIEW_LOG_CONFIG,
+  thinking: "low",
+  binaries: DEFAULT_HOST_REVIEW_CONFIG.binaries,
+};
+
+const answer =
+  (value: unknown, seen?: { system: string; user: string }[]): Reviewer =>
+  async (system, user) => {
+    seen?.push({ system, user });
+    return JSON.stringify(value);
+  };
+
+function context(root: string, overrides: Record<string, unknown> = {}) {
+  const notes: string[] = [];
+  const status = new Map<string, string | undefined>();
+  const ctx = {
+    cwd: root,
+    hasUI: true,
+    mode: "tui",
+    signal: undefined,
+    sessionManager: { getSessionId: () => "session-1", getBranch: () => [] },
+    ui: {
+      notify: (message: string) => notes.push(message),
+      setStatus: (key: string, value: string | undefined) => status.set(key, value),
+    },
+    ...overrides,
+  } as unknown as ExtensionContext;
+  return { ctx, notes, status };
+}
+
+function tempRoot(t: TestContext, prefix: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("fileReview is global-only and reports its own config errors", () => {
+  const fromProject = mergeConfigLayers(DEFAULT_CONFIG, {}, {
+    fileReview: { mode: "auto", model: "a/b" },
+  } as never);
+  assert.equal(fromProject.fileReview?.mode, "human");
+  const global = mergeConfigLayers(
+    DEFAULT_CONFIG,
+    { fileReview: { mode: "auto", model: "a/b" } } as never,
+    {},
+  );
+  assert.equal(global.fileReview?.mode, "auto");
+  const broken = mergeConfigLayers(DEFAULT_CONFIG, { fileReview: { mode: "auto" } } as never, {});
+  assert.equal(broken.fileReview?.mode, "human");
+  assert.equal(broken.fileReview?.error, 'fileReview.model must be "provider/model-id"');
+  // Resolving the merged entry again, as the extension does, keeps the error.
+  assert.equal(
+    resolveHostReviewConfig(broken.fileReview, "fileReview").error,
+    'fileReview.model must be "provider/model-id"',
+  );
+  assert.equal(
+    resolveHostReviewConfig({ mode: "auto", model: "a/b", binaries: { sh: "sh" } }, "fileReview")
+      .error,
+    "fileReview.binaries.sh must be an absolute path",
+  );
+});
+
+test("the reviewer is told it judges a file access, not a host command", () => {
+  const files = reviewInstructions("", "file_access");
+  const host = reviewInstructions();
+  assert.match(files, /a file read, write or edit the agent wants to make/);
+  assert.match(files, /`read`, `write` or `edit` tool call/);
+  assert.match(files, /It adds no rule/);
+  assert.doesNotMatch(files, /`host_bash` call/);
+  assert.doesNotMatch(files, /\{\{/);
+  assert.match(host, /a shell command the agent wants to run/);
+  assert.match(host, /`host_bash` call/);
+  assert.doesNotMatch(host, /\{\{/);
+});
+
+test("planned file actions carry the target and truncated changes", () => {
+  assert.deepEqual(fileAction({ tool: "read", path: "/x/a", offset: 3, limit: 10 }, "/w"), {
+    tool: "read",
+    path: "/x/a",
+    cwd: "/w",
+    sandbox_permissions: "require_escalated",
+    outside: "allowRead",
+    offset: 3,
+    limit: 10,
+  });
+  const big = "a".repeat(20_000);
+  const write = fileAction({ tool: "write", path: "/x/b", content: big }, "/w");
+  assert.equal(write.outside, "allowWrite");
+  assert.equal(write.content_bytes, 20_000);
+  assert.ok(write.content!.length < 9 * 1024);
+  assert.match(write.content!, /<truncated omitted_approx_tokens=/);
+  const edit = fileAction(
+    { tool: "edit", path: "/x/c", edits: [{ oldText: "old", newText: "new" }] },
+    "/w",
+  );
+  assert.deepEqual(edit.edits, [{ oldText: "old", newText: "new" }]);
+});
+
+test("secret files and persistent or configuration writes always go to the operator", () => {
+  const action = (tool: FileAction["tool"], path: string): FileAction => ({
+    tool,
+    path,
+    cwd: "/work",
+    sandbox_permissions: "require_escalated",
+    outside: tool === "read" ? "allowRead" : "allowWrite",
+  });
+  const agentDir = "/home/me/.pi/agent";
+  for (const [tool, path] of [
+    ["read", "/home/me/.ssh/config"],
+    ["read", "/srv/app/.env"],
+    ["read", "/srv/app/server.pem"],
+    ["write", "/home/me/.aws/credentials"],
+    ["write", "/home/me/.pi/agent/sandbox.json"],
+    ["edit", "/home/me/.pi/agent/extensions/x.ts"],
+    ["write", "/home/me/.bashrc"],
+    ["edit", "/home/me/.zshrc"],
+    ["write", "/srv/repo/.git/hooks/pre-commit"],
+    ["write", "/home/me/Library/LaunchAgents/x.plist"],
+    ["write", "/srv/other/.pi/sandbox.json"],
+  ] as const) {
+    assert.ok(fileAlwaysAskReason(action(tool, path), agentDir), `${tool} ${path}`);
+  }
+  for (const [tool, path] of [
+    ["read", "/home/me/.bashrc"],
+    ["read", "/home/me/notes/todo.md"],
+    ["write", "/srv/other/README.md"],
+    ["edit", "/home/me/projects/app/src/index.ts"],
+  ] as const) {
+    assert.equal(fileAlwaysAskReason(action(tool, path), agentDir), undefined, `${tool} ${path}`);
+  }
+});
+
+test("write review runs after denyWrite and before the prompt", async () => {
+  let prompts = 0;
+  let saves = 0;
+  const run = (review: () => Promise<"allow" | "deny" | "ask">, path = "/outside/file") =>
+    resolveWritePermission({
+      path,
+      allowWrite: ["/work"],
+      denyWrite: ["/outside/denied"],
+      baseCwd: "/work",
+      review,
+      prompt: async (value) => {
+        prompts++;
+        return { action: "session", value };
+      },
+      saveWritePermission: async () => {
+        saves++;
+      },
+    });
+  assert.deepEqual(await run(async () => "allow"), { action: "reviewed" });
+  assert.deepEqual(await run(async () => "deny"), { action: "review-denied" });
+  assert.equal(prompts, 0);
+  assert.equal(saves, 0);
+  assert.deepEqual(await run(async () => "ask"), { action: "granted", value: "/outside/file" });
+  assert.equal(prompts, 1);
+  assert.equal(saves, 1);
+  let reviewed = 0;
+  const denied = await run(async () => {
+    reviewed++;
+    return "allow";
+  }, "/outside/denied");
+  assert.deepEqual(denied, { action: "deny" });
+  assert.equal(reviewed, 0);
+});
+
+test("file review allows, denies, asks, logs, and pauses after repeated denials", async (t) => {
+  const root = tempRoot(t, "pi-file-review-");
+  const logFile = join(root, "review.log");
+  let verdict: unknown = { outcome: "allow" };
+  const seen: { system: string; user: string }[] = [];
+  const review = createFileReview(() => auto, {
+    logFile,
+    reviewer: () => async (system, user, signal, tools) =>
+      answer(verdict, seen)(system, user, signal, tools),
+    reviewExec: async () => ({ stdout: Buffer.alloc(0), exitCode: 0 }),
+  });
+  const { ctx, notes, status } = context(root);
+  review.start(ctx);
+  assert.equal(status.get("file-review"), "files: auto-review (fake/reviewer)");
+
+  const target = join(root, "outside", "notes.md");
+  assert.deepEqual(await review.review(ctx, { tool: "read", path: target }), {
+    decision: "allow",
+  });
+  assert.match(seen[0]!.system, /a file read, write or edit/);
+  assert.match(seen[0]!.user, /"tool": "read"/);
+  assert.match(seen[0]!.user, new RegExp(JSON.stringify(target).slice(1, -1)));
+  assert.match(notes.at(-1)!, /auto-approved/);
+
+  // A secret path never reaches the reviewer.
+  const before = seen.length;
+  assert.deepEqual(await review.review(ctx, { tool: "read", path: join(root, ".env") }), {
+    decision: "ask",
+  });
+  assert.equal(seen.length, before);
+
+  verdict = { outcome: "deny", risk_level: "high", rationale: "Unrelated to the task." };
+  for (let i = 0; i < 3; i++) {
+    const result = await review.review(ctx, { tool: "write", path: target, content: "x" });
+    assert.equal(result.decision, "deny");
+    assert.match(
+      (result as { reason: string }).reason,
+      /denied by the automatic reviewer: Unrelated to the task\. The agent must not/,
+    );
+  }
+  assert.equal(status.get("file-review"), "files: human (auto-review paused)");
+  const calls = seen.length;
+  assert.deepEqual(await review.review(ctx, { tool: "read", path: target }), { decision: "ask" });
+  assert.equal(seen.length, calls);
+
+  const lines = readFileSync(logFile, "utf-8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(lines.length, 5);
+  assert.equal(lines[0].tool, "read");
+  assert.equal(lines[0].path, target);
+  assert.equal(lines[0].decision, "allow");
+  assert.equal(lines[1].decision, "ask");
+  assert.match(lines[1].reason, /secret or credential file/);
+  assert.equal(lines[2].decision, "deny");
+
+  // A new session resumes auto-review.
+  review.start(ctx);
+  verdict = { outcome: "allow" };
+  assert.deepEqual(await review.review(ctx, { tool: "read", path: target }), {
+    decision: "allow",
+  });
+});
+
+test("file review stays out of the way when off, without a UI, or on reviewer failure", async (t) => {
+  const root = tempRoot(t, "pi-file-review-");
+  let calls = 0;
+  const reviewer = () => async () => {
+    calls++;
+    throw new Error("provider down");
+  };
+  const human = createFileReview(() => DEFAULT_HOST_REVIEW_CONFIG, { reviewer });
+  const { ctx } = context(root);
+  human.start(ctx);
+  assert.deepEqual(await human.review(ctx, { tool: "read", path: "/x" }), { decision: "ask" });
+
+  const review = createFileReview(() => auto, { reviewer, logFile: join(root, "log") });
+  const headless = context(root, { hasUI: false }).ctx;
+  review.start(headless);
+  assert.deepEqual(await review.review(headless, { tool: "read", path: "/x" }), {
+    decision: "ask",
+  });
+  assert.equal(calls, 0);
+  review.start(ctx);
+  assert.deepEqual(await review.review(ctx, { tool: "read", path: "/x" }), { decision: "ask" });
+  assert.equal(calls, 1);
+});
+
+test("a review in flight when the session stops grants nothing", async (t) => {
+  const root = tempRoot(t, "pi-file-review-");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const review = createFileReview(() => auto, {
+    logFile: join(root, "log"),
+    reviewer: () => async () => {
+      await gate;
+      return JSON.stringify({ outcome: "allow" });
+    },
+  });
+  const { ctx } = context(root);
+  review.start(ctx);
+  const pending = review.review(ctx, { tool: "read", path: "/x" });
+  await setImmediate();
+  review.stop();
+  release();
+  assert.equal((await pending).decision, "deny");
+});
+
+const sandboxed = existsSync("/usr/bin/bwrap") || process.platform === "darwin";
+
+async function extensionFixture(t: TestContext, reviewer: Reviewer) {
+  const root = tempRoot(t, "pi-file-review-ext-");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  mkdirSync(join(root, "work"));
+  mkdirSync(join(root, "outside"));
+  writeFileSync(
+    join(agentDir, "sandbox.json"),
+    JSON.stringify({
+      enabled: true,
+      network: { allowedDomains: [] },
+      filesystem: {
+        denyRead: [],
+        allowRead: [join(root, "work")],
+        allowWrite: [join(root, "work")],
+        denyWrite: [join(root, "outside", "denied")],
+      },
+      fileReview: { mode: "auto", model: "fake/reviewer" },
+    }),
+  );
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  });
+  const handlers = new Map<string, (event: any, ctx: ExtensionContext) => any>();
+  let prompts = 0;
+  let prompt: Component | undefined;
+  const notes: string[] = [];
+  const tui = { requestRender() {} } as unknown as TUI;
+  const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+  const api = {
+    registerTool() {},
+    on: (event: string, handler: (event: any, ctx: ExtensionContext) => any) =>
+      handlers.set(event, handler),
+    registerFlag() {},
+    registerShortcut() {},
+    registerCommand() {},
+    getFlag: () => false,
+    events: { emit() {} },
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: join(root, "work"),
+    hasUI: true,
+    mode: "tui",
+    isProjectTrusted: () => false,
+    sessionManager: { getSessionId: () => "s", getBranch: () => [] },
+    ui: {
+      notify: (message: string) => notes.push(message),
+      setStatus() {},
+      theme,
+      custom(
+        factory: (
+          tui: TUI,
+          theme: Theme,
+          keybindings: unknown,
+          done: (result: unknown) => void,
+        ) => Component & { dispose?(): void },
+      ) {
+        prompts++;
+        return new Promise((resolve) => {
+          const component = factory(tui, theme, {}, (result) => {
+            prompt = undefined;
+            resolve(result);
+            component.dispose?.();
+          });
+          prompt = component;
+        });
+      },
+    },
+  } as unknown as ExtensionToolContext;
+  createSandboxExtension({
+    fileReview: { reviewer: () => reviewer, logFile: join(agentDir, "file-review.log") },
+  })(api);
+  t.after(() => handlers.get("session_shutdown")!({}, ctx));
+  await handlers.get("session_start")!({}, ctx);
+  return {
+    root,
+    notes,
+    prompts: () => prompts,
+    send: (data: string) => {
+      assert.ok(prompt, "Permission prompt must be showing");
+      prompt.handleInput?.(data);
+    },
+    call: (toolName: string, input: Record<string, unknown>) =>
+      handlers.get("tool_call")!({ toolName, input }, ctx),
+  };
+}
+
+test(
+  "blocked read/write/edit calls go to the reviewer before the operator",
+  { skip: !sandboxed },
+  async (t) => {
+    let verdict: unknown = { outcome: "allow" };
+    let reviews = 0;
+    const f = await extensionFixture(t, async () => {
+      reviews++;
+      return JSON.stringify(verdict);
+    });
+    const outside = join(f.root, "outside", "file.txt");
+
+    // Allowed paths are not reviewed.
+    assert.equal(await f.call("read", { path: join(f.root, "work", "a") }), undefined);
+    assert.equal(reviews, 0);
+
+    // An allow lets each call through once, without a prompt or a grant.
+    assert.equal(await f.call("read", { path: outside }), undefined);
+    assert.equal(await f.call("write", { path: outside, content: "hi" }), undefined);
+    assert.equal(
+      await f.call("edit", { path: outside, edits: [{ oldText: "hi", newText: "yo" }] }),
+      undefined,
+    );
+    assert.equal(reviews, 3);
+    assert.equal(f.prompts(), 0);
+    assert.equal(await f.call("read", { path: outside }), undefined);
+    assert.equal(reviews, 4, "an allow adds no rule; the next call is reviewed again");
+
+    // denyWrite is never reviewed.
+    const denied = await f.call("write", { path: join(f.root, "outside", "denied"), content: "" });
+    assert.equal(denied.block, true);
+    assert.match(denied.reason, /in denyWrite/);
+    assert.equal(reviews, 4);
+
+    // A deny blocks with the reviewer's rationale.
+    verdict = { outcome: "deny", risk_level: "high", rationale: "Not part of the task." };
+    const blocked = await f.call("write", { path: outside, content: "x" });
+    assert.equal(blocked.block, true);
+    assert.match(blocked.reason, /automatic reviewer: Not part of the task/);
+    assert.equal(f.prompts(), 0);
+
+    // An unusable answer falls back to the normal prompt.
+    verdict = "not json";
+    const pending = f.call("read", { path: outside });
+    for (let i = 0; i < 50 && f.prompts() === 0; i++) await setImmediate();
+    assert.equal(f.prompts(), 1);
+    f.send("\r"); // Allow for this session only.
+    assert.equal(await pending, undefined);
+    // The operator's session grant now covers the path; no more reviews.
+    const reviewed = reviews;
+    assert.equal(await f.call("read", { path: outside }), undefined);
+    assert.equal(reviews, reviewed);
+    assert.equal(f.prompts(), 1);
+  },
+);

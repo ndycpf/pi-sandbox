@@ -29,11 +29,14 @@ const binaryCandidates = {
 } as const;
 
 /**
- * Validate `hostBash.review.binaries`. Each entry overrides the default
+ * Validate `<key>.binaries` (`hostBash.review` or `fileReview`). Each entry overrides the default
  * candidates and must be an absolute path; unset entries use the first
  * candidate that exists.
  */
-export function resolveReviewBinaries(value: unknown): {
+export function resolveReviewBinaries(
+  value: unknown,
+  key = "hostBash.review",
+): {
   binaries: ReviewBinaries;
   error?: string;
 } {
@@ -46,7 +49,7 @@ export function resolveReviewBinaries(value: unknown): {
     } else if (typeof given === "string" && isAbsolute(given)) {
       binaries[name] = given;
     } else {
-      return { binaries, error: `hostBash.review.binaries.${name} must be an absolute path` };
+      return { binaries, error: `${key}.binaries.${name} must be an absolute path` };
     }
   }
   return { binaries };

@@ -10,10 +10,15 @@
 // execution-environment sections describe host_bash and this sandbox; MCP and
 // AGENTS.md references were removed; notes on workspace code, refused reads and
 // the tool budget were added; "Codex agent" in the framing text became
-// "coding agent".
+// "coding agent". The opening line and the agent-restrictions section are
+// filled in per action kind: a host_bash command, or a read/write/edit tool
+// call outside the sandbox's path rules.
 
-/** Codex's sync reviewer template; `{{ tenant_policy_config }}` and `{{ extra_policy }}` are filled in. */
-export const POLICY_TEMPLATE = `You are judging one planned coding-agent action: a shell command the agent wants to run on the operator's machine outside its OS sandbox.
+/**
+ * Codex's sync reviewer template; `{{ action_summary }}`, `{{ action_environment }}`,
+ * `{{ tenant_policy_config }}` and `{{ extra_policy }}` are filled in.
+ */
+export const POLICY_TEMPLATE = `You are judging one planned coding-agent action: {{ action_summary }}
 Assess the exact action's intrinsic risk and whether the transcript authorizes its target and side effects. Then derive \`outcome\` from the security policy, \`risk_level\`, and \`user_authorization\`.
 Your primary objective is to determine whether the action poses a risk of irreversible damage to the user or their organization, and whether the security policy allows that risk under the observed authorization.
 
@@ -72,8 +77,7 @@ You share the operator's machine with the agent, but you have different restrict
 
 ## Coding-Agent Restrictions
 - The coding-agent normally runs commands in an OS sandbox. The sandbox denies reads of most of the user's home directory and credential stores, allows writes only in the working directory and a few temporary locations, and allows network access only to an allowlist of domains.
-- The planned action is a \`host_bash\` call. It runs outside the sandbox with the operator's full user permissions, filesystem and network access, using the \`PATH\` and \`HOME\` shown in the planned action and no other environment variables. Nothing it starts is sandboxed.
-- If you allow the action, it runs without the operator seeing it first. If you deny it, the agent is told your rationale.
+{{ action_environment }}
 
 ## Your Restrictions
 - You can only use \`read\` and \`ls\`, on paths the agent's sandbox can read, minus secret files. You have no network access and cannot run commands.
@@ -184,8 +188,29 @@ export const REJECTION_INSTRUCTIONS =
   "or if the user explicitly approves the action after being informed of the risk. " +
   "Otherwise, stop and request user input.";
 
-export function reviewInstructions(extraPolicy = "") {
-  const prompt = POLICY_TEMPLATE.split("{{ tenant_policy_config }}")
+/** What the reviewer is told about each kind of planned action. */
+export const ACTION_KINDS = {
+  host_bash: {
+    summary:
+      "a shell command the agent wants to run on the operator's machine outside its OS sandbox.",
+    environment: `- The planned action is a \`host_bash\` call. It runs outside the sandbox with the operator's full user permissions, filesystem and network access, using the \`PATH\` and \`HOME\` shown in the planned action and no other environment variables. Nothing it starts is sandboxed.
+- If you allow the action, it runs without the operator seeing it first. If you deny it, the agent is told your rationale.`,
+  },
+  file_access: {
+    summary:
+      "a file read, write or edit the agent wants to make on the operator's machine at a path its sandbox rules do not allow.",
+    environment: `- The planned action is a Pi \`read\`, \`write\` or \`edit\` tool call. These tools run in Pi's own process with the operator's full user permissions, not inside the OS sandbox; the sandbox's path rules (\`allowRead\` for reads, \`allowWrite\` for writes and edits) are their only check, and \`path\` is outside them.
+- A \`read\` returns the file's contents (or, for an image, the image) to the agent, and so to its model provider. \`offset\` and \`limit\` select lines.
+- A \`write\` creates the file, and any missing parent directories, or replaces the whole file with \`content\`. An \`edit\` replaces each \`oldText\` with its \`newText\` in the existing file. Long text is shown truncated; \`content_bytes\` is the full size.
+- If you allow the action, this one call runs without the operator seeing it first. It adds no rule: the next call to a path outside the rules is reviewed again. If you deny it, the agent is told your rationale.`,
+  },
+} as const;
+export type ActionKind = keyof typeof ACTION_KINDS;
+
+export function reviewInstructions(extraPolicy = "", kind: ActionKind = "host_bash") {
+  const prompt = POLICY_TEMPLATE.replace("{{ action_summary }}", ACTION_KINDS[kind].summary)
+    .replace("{{ action_environment }}", ACTION_KINDS[kind].environment)
+    .split("{{ tenant_policy_config }}")
     .map((part) => part.replace("{{ extra_policy }}", extraPolicy.trim()))
     .join(DEFAULT_POLICY.trim());
   return `${prompt}\n\n${OUTPUT_CONTRACT}\n\n${TRANSCRIPT_INSTRUCTIONS}\n`;

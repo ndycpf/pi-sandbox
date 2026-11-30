@@ -139,9 +139,34 @@ make in the permission prompt.
 entered with `!` are sandboxed by default; set `sandboxUserShell` to `false` to
 leave those commands unsandboxed.
 
-**Read, write, and edit tool calls** are intercepted before execution and
-checked against the same filesystem policy. The OS-level sandbox cannot cover
-these tools because they run directly in the Node.js process rather than in a
+**Read, write, and edit tools** are replaced by the same tools from Pi with
+their file operations routed through the sandbox's filesystem policy. Pi
+resolves the path as usual (a leading `@`, special spaces, a `file://` URL, the
+other spellings `read` tries), and the check is made at the point the file is
+used: the file is opened first, the check judges the file actually opened
+(symlinks followed), and the tool then reads or writes through that same open
+file. Replacing a symlink while a prompt or a review is pending therefore
+cannot redirect an approval to another file. A write identifies the existing
+directory it is about before the decision, and afterwards creates any missing
+directories and the file only inside that same directory, without following
+links. Each name is resolved against the directory just verified, never
+against a path that could be swapped: on Linux through the directory's
+descriptor, and elsewhere (Node has no descriptor-relative create there) by a
+short-lived helper process that changes into that directory and creates there,
+so Pi's own working directory is never changed. Pi then opens the file the
+helper made only if it is that very file. The helper runs on Pi's own runtime;
+a Bun-built Pi needs Bun 1.2.16 or later for it, and with an older Bun a write
+that has to create a file is refused. If the directory was replaced before the
+create, the write is refused and nothing is created; if it is moved during the
+create, anything made stays in the directory that was checked. Write and
+edit only change regular files (a named pipe or device is refused rather than
+waited on), and a write or edit through a symbolic link whose target does not
+exist or loops is refused. Ranged reads stream from the checked file as Pi's
+own read does. A read's file stays open until every read through it has
+finished, even when the call is cancelled. A `read` of a missing file outside
+the read rules is checked like any other, so the error that it does not exist
+comes only after the read is allowed. The OS-level sandbox cannot cover these
+tools because they run directly in the Node.js process rather than in a
 subprocess.
 
 When a block is triggered, a permission prompt with four options temporarily
@@ -314,8 +339,9 @@ network proxy of its own that allows no host, whatever the session allows.
 Reads follow the session's `denyRead`/`allowRead` and `credentials.files`, so
 a denied path fails or looks empty. On top of that, the reviewer never reads
 secret files even where the sandbox could, because what it reads is sent to
-the model provider: `/proc`, `/sys`, `/dev`, `~/.pi/agent/auth.json`,
-`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh`,
+the model provider: `/proc`, `/sys`, `/dev`, Pi's `auth.json`, `oauth.json`,
+`models.json` and `mcp.json` (in `~/.pi/agent` and in the agent directory
+actually in use, which `PI_CODING_AGENT_DIR` can move), `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh`,
 `~/.config/gcloud`, keychains, `.env*`, `*.pem`/`*.key` and similar, `id_*`,
 `.netrc`, `.npmrc`, credentials files. Each path is checked after resolving
 symlinks, and the sandbox also denies the listed directories and the
@@ -383,6 +409,96 @@ transcript (up to roughly 30k tokens) and the files it reads to the model
 provider you configured. Use auto-review for convenience
 on a machine and model you trust, not as a security boundary; keep `mode:
 "human"` where a wrong `allow` would be costly.
+
+### Permission prompt auto-review (optional)
+
+The same LLM reviewer can answer the sandbox's permission prompts first: a
+`read` outside `allowRead`, a `write` or `edit` outside `allowWrite`, and a
+`bash` or `bash_background` command that names a host outside `allowedDomains`.
+It is off by default and, like `hostBash`, can only be turned on in the
+**global** config; an `accessReview` entry in a project `.pi/sandbox.json` is
+ignored. It takes the same fields as `hostBash.review` (it does not need
+`hostBash` to be enabled), plus a switch for each kind of prompt:
+
+```jsonc
+{
+  "accessReview": {
+    "mode": "auto",
+    "model": "anthropic/claude-haiku-4-5",
+    // Which prompts the reviewer answers first. Each defaults to true;
+    // false always prompts you for that kind.
+    "read": true,    // read tool
+    "write": true,   // write and edit tools
+    "domain": true,  // bash / bash_background network access
+    // Optional, as for hostBash.review:
+    // "policyFile", "timeoutSeconds", "thinking", "binaries".
+    // The log is ~/.pi/agent/access-review.log.
+    "log": { "enabled": true, "maxBytes": 1048576, "files": 3 }
+  }
+}
+```
+
+The reviewer only sees calls that would otherwise prompt you. Paths and hosts
+already allowed are not reviewed; `denyWrite` and `deniedDomains` stay hard
+blocks that are never reviewed; `!` commands you type and `/sandbox-allow` and
+`sandbox_request_access` always prompt you. Its instructions are the host_bash
+reviewer's (Codex's policy, your `policyFile`), with the action described as a
+file access by Pi's in-process tools or as network access for a sandboxed
+command. Its user message has the same transcript records and a planned action
+JSON:
+
+- read/write/edit: `tool`, the resolved `path`, `cwd`, which rule list it is
+  outside (`allowRead` or `allowWrite`), and for `read` the `offset`/`limit`,
+  for `write` the new `content` and for `edit` the replacements (each cut to a
+  few KiB, with the full size);
+- domain: `tool: "network_access"`, the `host`, `cwd`, and the `trigger` tool
+  and command (cut to 8 KiB).
+
+It has the same read-only, offline `read` and `ls` checks.
+
+- **allow** for a read, write or edit lets that one call through. It grants
+  nothing: the next call outside the rules is reviewed again.
+- **allow** for a domain adds that exact host for the rest of the session, as
+  if you chose "Allow for this session only", because the sandbox's network
+  proxy enforces `allowedDomains` for the command and anything it starts. It
+  is never written to a config file.
+- **deny** blocks the call and returns the rationale to the agent with Codex's
+  rejection instructions. After 3 denials in a row (of any kind), auto-review
+  pauses for the rest of the session and every prompt is shown to you.
+- An error, a timeout or an unusable answer, and a high-risk allow without
+  enough user authorization, shows you the normal permission prompt, where
+  you can still grant a session, project or global rule.
+
+Some accesses always come to you whatever the reviewer would say. File paths
+are checked both as given and as the file they link to, so `~/.zshrc` linked
+to `dotfiles/zsh/main.zsh` still counts as a startup file, and so does
+`dotfiles/zsh/main.zsh` itself (the startup files and login-item directories
+in your home, in `$ZDOTDIR` and in `$XDG_CONFIG_HOME` as well as `~/.config`,
+are also matched by where they link to):
+
+- reads and writes of secret or credential files (the same list the reviewer
+  itself never reads: `.env*`, keys, `~/.ssh`, `~/.aws`, Pi's `auth.json`
+  and other key-bearing files in the active agent directory, ...);
+- writes to Pi's agent directory (`~/.pi/agent`, which holds `sandbox.json`
+  and extensions) or any `.pi` directory, shell startup files, `.git`
+  internals (hooks and configuration run code), and login items or services;
+- an `edit` with more than 20 replacements, since the reviewer is shown only
+  the first 20 and an allow would apply them all;
+- domains for a command that names credentials or pipes into a shell
+  (`curl ... | sh`). This is checked on the whole command, not on the copy cut
+  to 8 KiB for the reviewer.
+
+Auto-review runs only where the prompt could be shown instead (a session with
+a UI). The status bar shows `access: auto-review <kinds> (<model>)`, each
+decision is a notification, and every review is appended to
+`~/.pi/agent/access-review.log` (rotated like the host_bash log). The cautions
+under host_bash auto-review apply here too: an allowed read sends the file to
+the agent and its model provider, an allowed host can receive whatever later
+commands in the session send it, file contents and transcript text can try to
+talk the reviewer into `allow`, and each review sends the transcript and the
+planned action, including the content to be written, to the reviewer's
+provider. Hosts are found only in literal URLs in the command, as for the
+prompt; the proxy still blocks any other host.
 
 ### Background tasks
 
@@ -480,9 +596,9 @@ but not start sandboxed ones).
 
 | Rule | Behaviour |
 |------|-----------|
-| Domain not in `allowedDomains` | Prompted (bash and `!cmd`, unless `sandboxUserShell` is disabled) |
-| Path not in `allowRead` or `allowWrite` | Prompted (read tool); granting adds to `allowRead` |
-| Path not in `allowWrite` | Prompted (write/edit tools) |
+| Domain not in `allowedDomains` | Prompted (bash and `!cmd`, unless `sandboxUserShell` is disabled), or reviewed first with `accessReview` (bash only) |
+| Path not in `allowRead` or `allowWrite` | Prompted (read tool), or reviewed first with `accessReview`; granting adds to `allowRead` |
+| Path not in `allowWrite` | Prompted (write/edit tools), or reviewed first with `accessReview` |
 | Path in `denyWrite` | Hard-blocked, no prompt |
 | Domain in `deniedDomains` | Hard-blocked at OS level, no prompt |
 

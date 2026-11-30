@@ -2,9 +2,10 @@ import { existsSync, opendirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { canonicalizePath, matchesPattern } from "./policy.ts";
+import { canonicalizePath, matchesPattern, matchesPatternLexically } from "./policy.ts";
 
 /** One reviewer command: `shell -c command` in `cwd`, with extra paths the sandbox must deny. */
 export type ReviewRequest = { command: string; cwd: string; shell: string; denyRead: string[] };
@@ -29,11 +30,14 @@ const binaryCandidates = {
 } as const;
 
 /**
- * Validate `hostBash.review.binaries`. Each entry overrides the default
+ * Validate `<key>.binaries` (`hostBash.review` or `accessReview`). Each entry overrides the default
  * candidates and must be an absolute path; unset entries use the first
  * candidate that exists.
  */
-export function resolveReviewBinaries(value: unknown): {
+export function resolveReviewBinaries(
+  value: unknown,
+  key = "hostBash.review",
+): {
   binaries: ReviewBinaries;
   error?: string;
 } {
@@ -46,7 +50,7 @@ export function resolveReviewBinaries(value: unknown): {
     } else if (typeof given === "string" && isAbsolute(given)) {
       binaries[name] = given;
     } else {
-      return { binaries, error: `hostBash.review.binaries.${name} must be an absolute path` };
+      return { binaries, error: `${key}.binaries.${name} must be an absolute path` };
     }
   }
   return { binaries };
@@ -67,6 +71,9 @@ const secretDirs = [
   "/sys",
   "/dev",
   "~/.pi/agent/auth.json",
+  "~/.pi/agent/oauth.json",
+  "~/.pi/agent/models.json",
+  "~/.pi/agent/mcp.json",
   "~/.ssh",
   "~/.gnupg",
   "~/.aws",
@@ -89,6 +96,16 @@ const secretNames = [
   /^\.git-credentials$/,
 ];
 
+// Pi's credential and key-bearing config files in the active agent directory,
+// which PI_CODING_AGENT_DIR can move away from the default listed above.
+const agentSecretFiles = ["auth.json", "oauth.json", "models.json", "mcp.json"];
+
+/** The fixed secret paths plus those in the active agent directory, canonical. */
+function secretPaths() {
+  const dir = getAgentDir();
+  return [...secretDirs, ...agentSecretFiles.map((name) => canonicalizePath(join(dir, name)))];
+}
+
 // Process state is mounted by the sandbox itself and cannot be denied there; it
 // is refused by path only. The sandbox sees just the reviewer's own process.
 const pathOnlyDirs = new Set(["/proc", "/sys", "/dev"]);
@@ -101,7 +118,7 @@ const maxWalkEntries = 50_000;
  * the walk stopped at its entry limit, and then nothing should be read.
  */
 export function secretDenyPaths(cwd: string, limit = maxWalkEntries) {
-  const paths = secretDirs
+  const paths = secretPaths()
     .filter((dir) => !pathOnlyDirs.has(dir))
     .map((dir) => canonicalizePath(dir, cwd));
   const pending = [cwd];
@@ -134,11 +151,22 @@ export function secretDenyPaths(cwd: string, limit = maxWalkEntries) {
   return { paths: [...new Set(paths)], complete: !pending.length && seen < limit };
 }
 
-/** Whether `path`, after resolving symlinks, is a secret file the reviewer must not read. */
-export function isSecretPath(path: string, cwd: string) {
+/**
+ * Whether `path`, after resolving symlinks, is a secret file the reviewer must
+ * not read. With `asWritten`, the path is judged as given instead, without
+ * following its links (a secret's name on a link to an ordinary-looking file).
+ */
+export function isSecretPath(path: string, cwd: string, asWritten = false) {
+  if (asWritten) {
+    return (
+      matchesPatternLexically(path, secretPaths(), cwd) ||
+      secretNames.some((name) => name.test(basename(path)))
+    );
+  }
   const real = canonicalizePath(path, cwd);
   return (
-    matchesPattern(real, secretDirs, cwd) || secretNames.some((name) => name.test(basename(real)))
+    matchesPattern(real, secretPaths(), cwd) ||
+    secretNames.some((name) => name.test(basename(real)))
   );
 }
 

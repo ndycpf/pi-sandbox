@@ -49,7 +49,7 @@ import {
   type PlannedAction,
   resolveHostReviewConfig,
   type Reviewer,
-  reviewCommand,
+  reviewAction,
   reviewSystemPrompt,
   transcriptRecords,
   truncateText,
@@ -178,10 +178,10 @@ test("some commands always need the operator", () => {
   }
 });
 
-test("reviewCommand falls back to ask on anything but a clear answer", async () => {
+test("reviewAction falls back to ask on anything but a clear answer", async () => {
   const signal = new AbortController().signal;
   const review = (reviewer: Reviewer, action = input) =>
-    reviewCommand(reviewer, auto, action, [], exec, signal);
+    reviewAction(reviewer, auto, action, [], exec, signal);
   assert.equal((await review(answer({ outcome: "allow" }))).decision, "allow");
   const denied = await review(answer({ outcome: "deny", risk_level: "high", rationale: "no" }));
   assert.deepEqual(denied, {
@@ -218,12 +218,12 @@ test("reviewCommand falls back to ask on anything but a clear answer", async () 
   assert.equal(called, false);
 });
 
-test("reviewCommand sends Codex's instructions, transcript and planned action", async (t) => {
+test("reviewAction sends Codex's instructions, transcript and planned action", async (t) => {
   const expired = new AbortController();
   const timeout = t.mock.method(AbortSignal, "timeout", () => expired.signal);
   let system = "",
     user = "";
-  const pending = reviewCommand(
+  const pending = reviewAction(
     (s, u) => {
       system = s;
       user = u;
@@ -273,7 +273,7 @@ test("operator policy file fills Codex's extra policy slot", (t) => {
 test("operator policy file errors fall back to the operator", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-review-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const missing = await reviewCommand(
+  const missing = await reviewAction(
     answer({ outcome: "allow" }),
     { ...auto, policyFile: join(dir, "missing.md") },
     input,
@@ -532,7 +532,7 @@ test("modelReviewer calls the configured model with Pi's credentials", async (t)
     },
   } as unknown as ExtensionToolContext;
   const target = `${model.provider}/${model.id}`;
-  const verdict = await reviewCommand(
+  const verdict = await reviewAction(
     modelReviewer(ctx, target),
     { ...auto, model: target },
     input,
@@ -545,7 +545,7 @@ test("modelReviewer calls the configured model with Pi's credentials", async (t)
   assert.equal(faux.state.callCount, 1);
   // Codex's default thinking level, with room for it in the output cap.
   assert.partialDeepStrictEqual(sent[0], { reasoning: "low", maxTokens: 4096 });
-  await reviewCommand(
+  await reviewAction(
     modelReviewer(ctx, target, "off"),
     { ...auto, model: target },
     input,
@@ -555,7 +555,7 @@ test("modelReviewer calls the configured model with Pi's credentials", async (t)
   );
   assert.equal((sent[1] as { reasoning?: string }).reasoning, undefined);
   assert.equal((sent[1] as { maxTokens?: number }).maxTokens, 2048);
-  const missing = await reviewCommand(
+  const missing = await reviewAction(
     modelReviewer(ctx, "nope/model"),
     auto,
     input,
@@ -737,7 +737,7 @@ test("modelReviewer runs read and ls calls before the answer", async (t) => {
     },
   } as unknown as ExtensionToolContext;
   const target = `${model.provider}/${model.id}`;
-  const verdict = await reviewCommand(
+  const verdict = await reviewAction(
     modelReviewer(ctx, target),
     { ...auto, model: target },
     { ...input, cwd, command: [...input.command.slice(0, 4), "./deploy.sh"] },

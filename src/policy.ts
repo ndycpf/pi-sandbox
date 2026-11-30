@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 
@@ -87,6 +87,37 @@ function expandPath(filePath: string, baseCwd: string = process.cwd()): string {
   return resolve(baseCwd, filePath.replace(/^~(?=$|\/)/, homedir()));
 }
 
+/** Resolve symlinks, or undefined when the target cannot be known (a dangling or looping link). */
+export function realTarget(absolutePath: string): string | undefined {
+  try {
+    return realpathSync.native(absolutePath);
+  } catch {
+    // Missing tail: resolve the nearest entry that exists, without following it.
+  }
+  const tail: string[] = [];
+  let probe = absolutePath;
+  for (;;) {
+    let exists = true;
+    try {
+      lstatSync(probe);
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      try {
+        return resolve(realpathSync.native(probe), ...tail);
+      } catch {
+        // It exists but does not resolve: a link to nothing, or a loop.
+        return undefined;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return undefined;
+    tail.unshift(basename(probe));
+    probe = parent;
+  }
+}
+
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {
   const absolutePath = expandPath(filePath, baseCwd);
   try {
@@ -118,11 +149,34 @@ export function matchesPattern(
     const absolutePattern = pattern.includes("*")
       ? expandPath(pattern, baseCwd)
       : canonicalizePath(pattern, baseCwd);
-    if (pattern.includes("*")) {
-      const escaped = absolutePattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-      return new RegExp(`^${escaped}$`).test(absolutePath);
-    }
-    const separator = absolutePattern.endsWith("/") ? "" : "/";
-    return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
+    return patternMatches(absolutePath, absolutePattern, pattern.includes("*"));
   });
+}
+
+/**
+ * Like `matchesPattern`, but on the path as written: its symlinks are not
+ * followed. Each pattern is tried both as written and resolved.
+ */
+export function matchesPatternLexically(
+  filePath: string,
+  patterns: string[],
+  baseCwd: string = process.cwd(),
+): boolean {
+  const absolutePath = expandPath(filePath, baseCwd);
+  return patterns.some((pattern) => {
+    const glob = pattern.includes("*");
+    return [
+      expandPath(pattern, baseCwd),
+      ...(glob ? [] : [canonicalizePath(pattern, baseCwd)]),
+    ].some((absolutePattern) => patternMatches(absolutePath, absolutePattern, glob));
+  });
+}
+
+function patternMatches(absolutePath: string, absolutePattern: string, glob: boolean) {
+  if (glob) {
+    const escaped = absolutePattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`).test(absolutePath);
+  }
+  const separator = absolutePattern.endsWith("/") ? "" : "/";
+  return absolutePath === absolutePattern || absolutePath.startsWith(absolutePattern + separator);
 }

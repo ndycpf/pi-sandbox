@@ -13,6 +13,11 @@ import { Type } from "typebox";
 
 import type { SpawnedTask } from "./background-session.ts";
 
+import {
+  type AccessReviewDeps,
+  createAccessReview,
+  resolveAccessReviewConfig,
+} from "./access-review.ts";
 import { createBackgroundSession } from "./background-session.ts";
 import { BACKGROUND_TOOL } from "./background-tool.ts";
 import {
@@ -24,9 +29,11 @@ import {
   resolveBackgroundBashConfig,
   resolveHostBashConfig,
 } from "./config.ts";
+import { type FileCall, registerFileTools } from "./file-tools.ts";
 import { registerHostBash } from "./host-bash.ts";
 import {
   canonicalizePath,
+  decideWritePolicy,
   domainIsAllowed,
   extractDomainsFromCommand,
   matchesPattern,
@@ -59,7 +66,18 @@ import {
   warnIfLinuxUnenforcedGlobs,
 } from "./ui.ts";
 
-export default function (pi: ExtensionAPI) {
+export type SandboxExtensionDeps = {
+  /** Overrides for the permission-prompt auto-reviewer (tests). */
+  accessReview?: AccessReviewDeps;
+};
+
+export function createSandboxExtension(deps: SandboxExtensionDeps = {}) {
+  return (pi: ExtensionAPI) => sandboxExtension(pi, deps);
+}
+
+export default createSandboxExtension();
+
+function sandboxExtension(pi: ExtensionAPI, deps: SandboxExtensionDeps) {
   const sandboxManager = createSandboxManager();
   const reviewSandbox = createReviewSandbox(sandboxManager);
   pi.registerFlag("no-sandbox", {
@@ -79,6 +97,12 @@ export default function (pi: ExtensionAPI) {
   let hostBash: ReturnType<typeof registerHostBash> | undefined;
   let projectTrusted = false;
   const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
+  // accessReview is global-only, so project trust does not change it.
+  // The auto-reviewer reads through the sandbox, read-only and offline.
+  const accessReview = createAccessReview(
+    (cwd) => resolveAccessReviewConfig(loadConfig(cwd, false).accessReview),
+    { reviewExec: reviewSandbox.exec, ...deps.accessReview },
+  );
   const backgroundConfig = (cwd: string) =>
     resolveBackgroundBashConfig(loadConfig(cwd, projectTrusted).backgroundBash);
   // Long-running tasks belong to this session and this sandbox: they are
@@ -177,6 +201,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     hostBash?.start(ctx);
+    accessReview.start(ctx);
     // Tasks started while the sandbox was off must not keep running
     // unsandboxed, and none may start until it is on.
     return changeSandbox("enable", async () => {
@@ -213,6 +238,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     hostBash?.stop();
+    accessReview.stop(ctx);
     cancelPermissionPrompts(pi);
     // No task may start while the sandbox is torn down.
     return changeSandbox("disable", async () => {
@@ -505,8 +531,6 @@ export default function (pi: ExtensionAPI) {
     if (!sandboxEnabled) return;
     const config = loadConfig(ctx.cwd, projectTrusted);
     if (!config.enabled) return;
-    const { projectPath, globalPath } = getConfigPaths(ctx.cwd);
-
     const bashCommand = isToolCallEventType("bash", event)
       ? event.input.command
       : event.toolName === BACKGROUND_TOOL &&
@@ -517,6 +541,23 @@ export default function (pi: ExtensionAPI) {
     if (sandboxInitialized && !config.network?.disabled && bashCommand !== undefined) {
       for (const domain of extractDomainsFromCommand(bashCommand)) {
         if (!domainIsAllowed(domain, effectiveDomains(ctx.cwd))) {
+          // A denied domain stays blocked by the proxy whatever is granted,
+          // so it is left to the operator, as before.
+          if (!domainIsAllowed(domain, config.network?.deniedDomains ?? [])) {
+            const verdict = await accessReview.review(ctx, {
+              tool: "network_access",
+              host: domain,
+              via: event.toolName,
+              command: bashCommand,
+            });
+            if (verdict.decision === "deny") return { block: true, reason: verdict.reason };
+            if (verdict.decision === "allow") {
+              // The sandbox proxy enforces allowedDomains, so letting the command
+              // through needs a grant: this exact host, for this session only.
+              await applyChoice("session", "domain", domain, ctx.cwd);
+              continue;
+            }
+          }
           const choice = await promptDomainBlock(
             pi,
             ctx,
@@ -529,52 +570,69 @@ export default function (pi: ExtensionAPI) {
               reason: `Network access to "${domain}" is blocked (not in allowedDomains).`,
             };
           }
+          accessReview.operatorAnswered();
           await applyChoice(choice.action, "domain", choice.value, ctx.cwd);
         }
       }
     }
-
-    if (isToolCallEventType("read", event)) {
-      const path = canonicalizePath(event.input.path, ctx.cwd);
-      if (!matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) {
-        const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
-        if (choice.action === "abort") {
-          return { block: true, reason: `Sandbox: read access denied for "${path}"` };
-        }
-        await applyChoice(choice.action, "read", choice.value, ctx.cwd);
-        return;
-      }
-    }
-
-    if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-      const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
-      const writePermission = await resolveWritePermission({
-        path,
-        allowWrite: effectiveWritePaths(ctx.cwd),
-        denyWrite: config.filesystem?.denyWrite ?? [],
-        baseCwd: ctx.cwd,
-        prompt: (path) => promptWriteBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds),
-        saveWritePermission: (choice, value) => applyChoice(choice, "write", value, ctx.cwd),
-      });
-      if (writePermission.action === "deny") {
-        return {
-          block: true,
-          reason:
-            `Sandbox: write access denied for "${path}" (in denyWrite). ` +
-            `To change this, edit denyWrite in:\n  ${projectPath}\n  ${globalPath}`,
-        };
-      }
-      if (writePermission.action === "abort") {
-        return {
-          block: true,
-          reason: `Sandbox: write access denied for "${path}" (not in allowWrite)`,
-        };
-      }
-      if (writePermission.action === "granted") {
-        return;
-      }
-    }
   });
+
+  /**
+   * Decide one read, write or edit on the file it will use (see
+   * file-tools.ts). Resolves when allowed; throws the agent's reason when not.
+   */
+  async function authorizeFile(ctx: ExtensionContext, call: FileCall): Promise<void> {
+    const config = loadConfig(ctx.cwd, projectTrusted);
+    const { path } = call;
+    if (call.tool === "read") {
+      if (matchesPattern(path, effectiveReadPaths(ctx.cwd), ctx.cwd)) return;
+      const verdict = await accessReview.review(ctx, call);
+      if (verdict.decision === "allow") return;
+      if (verdict.decision === "deny") throw new Error(verdict.reason);
+      const choice = await promptReadBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
+      if (choice.action === "abort") throw new Error(`Sandbox: read access denied for "${path}"`);
+      accessReview.operatorAnswered();
+      await applyChoice(choice.action, "read", choice.value, ctx.cwd);
+      return;
+    }
+    const allowWrite = effectiveWritePaths(ctx.cwd);
+    const denyWrite = config.filesystem?.denyWrite ?? [];
+    // Only a call that would prompt is reviewed; denyWrite is never reviewed.
+    if (decideWritePolicy(path, allowWrite, denyWrite, ctx.cwd) === "prompt") {
+      const verdict = await accessReview.review(ctx, call);
+      if (verdict.decision === "allow") return;
+      if (verdict.decision === "deny") throw new Error(verdict.reason);
+    }
+    const writePermission = await resolveWritePermission({
+      path,
+      allowWrite,
+      denyWrite,
+      baseCwd: ctx.cwd,
+      prompt: async (path) => {
+        const choice = await promptWriteBlock(pi, ctx, path, config.permissionPromptTimeoutSeconds);
+        if (choice.action !== "abort") accessReview.operatorAnswered();
+        return choice;
+      },
+      saveWritePermission: (choice, value) => applyChoice(choice, "write", value, ctx.cwd),
+    });
+    if (writePermission.action === "deny") {
+      const { projectPath, globalPath } = getConfigPaths(ctx.cwd);
+      throw new Error(
+        `Sandbox: write access denied for "${path}" (in denyWrite). ` +
+          `To change this, edit denyWrite in:\n  ${projectPath}\n  ${globalPath}`,
+      );
+    }
+    if (writePermission.action === "abort")
+      throw new Error(`Sandbox: write access denied for "${path}" (not in allowWrite)`);
+  }
+
+  // read, write and edit run their file operations through the checks, on the
+  // file actually used; with the sandbox off they are Pi's own.
+  registerFileTools(
+    pi,
+    (ctx) => sandboxEnabled && loadConfig(ctx.cwd, projectTrusted).enabled !== false,
+    authorizeFile,
+  );
 
   pi.on("session_start", async (event, ctx) => {
     // No task may start until the new session's sandbox is set up.
@@ -624,12 +682,16 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("Sandbox disabled via config", "info");
       return;
     }
-    if (sandboxEnabled) hostBash?.start(ctx);
+    if (sandboxEnabled) {
+      hostBash?.start(ctx);
+      accessReview.start(ctx);
+    }
     await enableSandbox(ctx, true);
   }
 
   pi.on("session_shutdown", async () => {
     hostBash?.stop();
+    accessReview.stop();
     cancelPermissionPrompts(pi);
     await background.detach();
     if (!sandboxInitialized) return;

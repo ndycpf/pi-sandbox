@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { type SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 
+import { type AccessReviewConfig, resolveAccessReviewConfig } from "./access-review.ts";
 import {
   DEFAULT_HOST_REVIEW_CONFIG,
   type HostReviewConfig,
@@ -28,6 +29,12 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
   permissionPromptTimeoutSeconds?: number;
   /** Operator-approved host Bash tool. Global-only; project values are ignored. */
   hostBash?: Partial<Omit<HostBashConfig, "review">> & { review?: Partial<HostReviewConfig> };
+  /**
+   * Who answers sandbox permission prompts (read, write/edit, domain): the
+   * operator only, or an LLM reviewer first, per kind. Global-only; project
+   * values are ignored.
+   */
+  accessReview?: Partial<AccessReviewConfig>;
   /** Sandboxed long-running commands (`bash_background`). */
   backgroundBash?: Partial<BackgroundBashConfig>;
   network?: NonNullable<SandboxRuntimeConfig["network"]> & {
@@ -221,6 +228,8 @@ export function mergeConfigLayers(
     allowProcessSignals: globalConfig.allowProcessSignals === true,
     // Host execution bypasses the sandbox; a project file must not enable or widen it.
     hostBash: resolveHostBashConfig(globalConfig.hostBash),
+    // An auto-approved access skips the operator; a project must not turn it on.
+    accessReview: resolveAccessReviewConfig(globalConfig.accessReview),
     // Sandboxed, so a project may turn it on; the merged entry is validated.
     backgroundBash: resolveBackgroundBashConfig({
       ...(typeof globalConfig.backgroundBash === "object" ? globalConfig.backgroundBash : {}),
